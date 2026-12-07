@@ -617,6 +617,34 @@ sp_run recv --all --save-patches "$T/spA/out" >/dev/null 2>&1
 ok "re-running recv --all --save-patches is idempotent" test "$(find "$T/spA/out" -type f | wc -l | tr -d ' ')" = "3"
 ok "idempotent re-run leaves the bodies unchanged" test "$(cat "$T/spA/out/"a_b*.patch | grep '^+BODY' | sort -u | wc -l | tr -d ' ')" = "3"
 
+# send rejects a body that is not valid UTF-8
+fresh_machine u8A >/dev/null
+fresh_machine u8B >/dev/null
+tx u8A init --peer user@host --name u8a >/dev/null 2>&1
+tx u8B init --peer user@host --name u8b >/dev/null 2>&1
+printf '\377\376 bad bytes\n' >"$T/bad8.patch"
+u8_send() { FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/u8B" FAKE_SSH_LOG="$T/u8.log" tx u8A send "$@"; }
+u8_err="$(u8_send --patch "$T/bad8.patch" 2>&1 >/dev/null)"
+u8_rc=$?
+ok "send --patch with invalid UTF-8 exits 1" test "$u8_rc" = "1"
+ok "send --patch invalid UTF-8 gives the controlled error" grep -qxF 'telex: message is not valid UTF-8 — telex carries text only' <<<"$u8_err"
+fails "send --patch invalid UTF-8 has no backtrace" grep -qE 'Error|\.rb:[0-9]' <<<"$u8_err"
+u8_err2="$(printf '\377\376 bad bytes\n' | u8_send - 2>&1 >/dev/null)"
+u8_rc2=$?
+ok "send - with invalid UTF-8 exits 1" test "$u8_rc2" = "1"
+ok "send - invalid UTF-8 gives the controlled error" grep -qxF 'telex: message is not valid UTF-8 — telex carries text only' <<<"$u8_err2"
+fails "send - invalid UTF-8 has no backtrace" grep -qE 'Error|\.rb:[0-9]' <<<"$u8_err2"
+fails "invalid UTF-8 sends make no ssh call" test -s "$T/u8.log"
+ok "invalid UTF-8 sends queue nothing" test "$(outbox_lines u8A)" = "0"
+ok "invalid UTF-8 sends reach no inbox" test "$(inbox_lines u8B)" = "0"
+printf 'caf\303\251 ok\n' | u8_send - >/dev/null 2>&1
+ok "valid multi-byte UTF-8 still sends" test "$(inbox_lines u8B)" = "1"
+printf '\377\376\nu8-after\n' | FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/u8B" tx u8A chat >"$T/u8chat.out" 2>"$T/u8chat.err"
+ok "chat skips an invalid UTF-8 line with a notice" grep -qF '  (message is not valid UTF-8 — skipped)' "$T/u8chat.out"
+ok "chat still sends the next line" inbox_has u8B "u8-after"
+ok "chat invalid line is not queued" test "$(outbox_lines u8A)" = "0"
+fails "chat invalid UTF-8 has no backtrace" grep -qE 'Error|\.rb:[0-9]' "$T/u8chat.err"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"

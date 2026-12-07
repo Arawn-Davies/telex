@@ -153,7 +153,7 @@ doesn't replace an active `/loop`.
 - `telex outbox` before assuming a message got through: an unreachable
   peer means it's queued, not lost, but it's still undelivered until
   flushed. `send` refuses a message over 8 MiB (8388608 bytes) outright, so split
-  large patches. A queued message the peer keeps rejecting for another reason
+  large patches, and refuses a body that is not valid UTF-8 (text only). A queued message the peer keeps rejecting for another reason
   blocks the ones behind it; tell the user rather than editing `~/.telex/outbox.jsonl` yourself.
 - If `send` aborts saying the remote command was not found, `remote_cmd`
   in THIS side's config must name the path to telex on the peer: re-run

@@ -313,16 +313,18 @@ def cmd_send(args)
   body =
     if patch_file
       die "no such file: #{patch_file}" unless File.exist?(patch_file)
-      File.read(patch_file)
+      File.binread(patch_file)
     elsif use_diff
       diff = `git diff`
       die "git diff produced no output (nothing unstaged in this directory?)" if diff.strip.empty?
       diff
     elsif args == ["-"] || (args.empty? && !$stdin.tty?)
-      $stdin.read
+      $stdin.binmode.read
     else
       args.join(" ")
     end
+  body = body.to_s.dup.force_encoding(Encoding::UTF_8)
+  die "message is not valid UTF-8 — telex carries text only" unless body.valid_encoding?
   die "empty message — pass text, pipe stdin (telex send -), or use --patch/--diff" if body.nil? || body.strip.empty?
 
   envelope = {
@@ -500,6 +502,11 @@ def cmd_chat(_args)
     line = $stdin.gets
     break if line.nil?
 
+    line = line.dup.force_encoding(Encoding::UTF_8)
+    unless line.valid_encoding?
+      puts "  (message is not valid UTF-8 — skipped)"
+      next
+    end
     line = line.chomp
     break if line == "/quit"
     next if line.strip.empty?
@@ -545,7 +552,8 @@ USAGE = <<~TXT
         to a local outbox instead of being dropped; it retries automatically
         on the next `send`, `flush`, or `watch`. A message whose JSON
         envelope exceeds 8 MiB (8388608 bytes, the peer's limit) is refused
-        up front and is neither sent nor queued.
+        up front and is neither sent nor queued; so is a body that is not
+        valid UTF-8 (telex carries text only).
         --to TARGET overrides the configured peer for one send; such a send
         does not flush the outbox, and if it fails it is not queued (exit 1).
 

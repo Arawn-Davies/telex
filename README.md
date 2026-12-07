@@ -169,6 +169,8 @@ to a different target does not flush the outbox and, if delivery fails, is not
 queued (it exits 1). A message whose JSON envelope is over 8 MiB (8388608 bytes,
 the limit the peer enforces) is refused by `send` and is neither sent nor
 queued; in `chat` such a line is skipped with a notice.
+A body that is not valid UTF-8 (telex carries text only) is refused the same
+way; `chat` skips such a line with a notice.
 
 `send` first tries to flush anything queued in the outbox, then delivers
 the new message. If the peer is unreachable it is queued, not dropped, and
@@ -300,11 +302,12 @@ The hook runs `python3 "$HOME/telex/bin/telex_hook.py"`, which runs
   has no rbenv `PATH`. Use the `PATH=$HOME/.rbenv/shims:$PATH` prefix shown
   in the key setup section.
 - **`ingest failed (exit 1): ...` warning**: the peer rejected the envelope
-  (for example not valid UTF-8). The message was queued. `flush` and `watch`
+  (for example a malformed envelope from another sender). The message was queued. `flush` and `watch`
   stop at the first message that fails, so a queued message the peer keeps
   rejecting stays at the head of the outbox and holds back everything behind
   it until you remove that line from `~/.telex/outbox.jsonl` by hand. (`send`
-  refuses an over-8 MiB message up front, so size alone no longer causes this.)
+  refuses an over-8 MiB message, or one that is not valid UTF-8, up front, so
+  neither causes this.)
 - **Prompted for a password / `Permission denied`**: telex never prompts.
   The key is not authorised on the peer, or `--ssh-opt -i ...` points at
   the wrong file.
