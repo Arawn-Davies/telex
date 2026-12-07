@@ -36,7 +36,18 @@ end
 
 def load_config
   die "not initialized — run: telex init --peer <ssh-target>" unless File.exist?(CONFIG_FILE)
-  JSON.parse(File.read(CONFIG_FILE))
+  cfg = parse_object(File.read(CONFIG_FILE))
+  die "config #{CONFIG_FILE} is not valid JSON — re-run telex init" unless cfg
+  cfg
+end
+
+# Parses one JSONL line; returns the Hash, or nil if it is unreadable
+# (not JSON, invalid UTF-8, or JSON that is not an object).
+def parse_object(text)
+  obj = JSON.parse(text)
+  obj.is_a?(Hash) ? obj : nil
+rescue JSON::ParserError, EncodingError
+  nil
 end
 
 def save_config(cfg)
@@ -234,8 +245,12 @@ def flush_outbox(cfg, quiet: false)
 
   delivered_ids = []
   blocked = false
-  lines.each do |line|
-    envelope = JSON.parse(line)
+  lines.each_with_index do |line, i|
+    envelope = parse_object(line)
+    if envelope.nil?
+      warn "telex: skipping unreadable outbox line #{i + 1}"
+      next
+    end
     if !blocked && deliver(envelope, cfg) == :delivered
       delivered_ids << envelope["id"]
       puts "flushed queued (#{envelope["type"]}) [#{envelope["id"]}]" unless quiet
@@ -248,11 +263,7 @@ def flush_outbox(cfg, quiet: false)
   with_outbox_lock do
     current = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : []
     keep = current.reject do |l|
-      id = begin
-        JSON.parse(l)["id"]
-      rescue JSON::ParserError, TypeError
-        next false
-      end
+      id = parse_object(l)&.fetch("id", nil)
       !id.nil? && delivered_ids.include?(id)
     end
     tmp = "#{OUTBOX_FILE}.#{Process.pid}.tmp"
@@ -332,8 +343,12 @@ def cmd_outbox(_args)
   lines = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : []
   return puts("(outbox empty)") if lines.empty?
 
-  lines.each do |line|
-    e = JSON.parse(line)
+  lines.each_with_index do |line, i|
+    e = parse_object(line)
+    if e.nil?
+      puts "(unreadable line #{i + 1})"
+      next
+    end
     preview = e["body"].to_s.tr("\n", " ")[0, 60]
     puts "[#{e["id"]}] (#{e["type"]}) queued at #{e["at"]}: #{preview}"
   end
@@ -370,8 +385,12 @@ def cmd_recv(args)
     return false
   end
 
-  new_lines.each do |line|
-    envelope = JSON.parse(line)
+  new_lines.each_with_index do |line, i|
+    envelope = parse_object(line)
+    if envelope.nil?
+      warn "telex: skipping unreadable inbox line #{start + i + 1}"
+      next
+    end
     type = envelope["type"] || "message"
 
     if save_dir && type == "patch"

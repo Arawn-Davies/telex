@@ -419,6 +419,52 @@ puts bad.uniq
 ok "every telex command named in README and SKILL.md exists in help" test -z "$docs_cmds"
 [ -n "$docs_cmds" ] && echo "$docs_cmds" | sed 's/^/     unknown: /'
 
+# unreadable lines in outbox/inbox/config do not crash
+fresh_machine uA >/dev/null
+fresh_machine uB >/dev/null
+tx uA init --peer user@host --name ua >/dev/null 2>&1
+tx uB init --peer user@host --name ub >/dev/null 2>&1
+printf 'garbage\n[1,2]\n' >"$T/uA/outbox.jsonl"
+FAKE_SSH_MODE=down tx uA send "after-garbage" >/dev/null 2>&1
+ob_list="$(tx uA outbox 2>&1)"
+ok "outbox lists an unparseable line" grep -qF '(unreadable line 1)' <<<"$ob_list"
+ok "outbox lists a non-object line" grep -qF '(unreadable line 2)' <<<"$ob_list"
+fails "outbox listing has no backtrace" grep -qE '\.rb:[0-9]' <<<"$ob_list"
+ok "outbox still lists the valid line" grep -q 'after-garbage' <<<"$ob_list"
+uf_err="$(FAKE_PEER_HOME="$T/uB" tx uA flush 2>&1 >/dev/null)"
+uf_rc=$?
+ok "flush past unreadable lines exits 0" test "$uf_rc" = "0"
+ok "flush warns for outbox line 1" grep -qxF 'telex: skipping unreadable outbox line 1' <<<"$uf_err"
+ok "flush warns for outbox line 2" grep -qxF 'telex: skipping unreadable outbox line 2' <<<"$uf_err"
+fails "flush has no backtrace" grep -qE '\.rb:[0-9]' <<<"$uf_err"
+ok "unreadable lines do not block later messages" inbox_has uB "after-garbage"
+ok "unreadable lines are kept in the outbox" test "$(outbox_lines uA)" = "2"
+
+fresh_machine uC >/dev/null
+tx uC init --peer user@host --name uc >/dev/null 2>&1
+printf '%s' '{"id":"r1","from":"x","body":"first-ok"}' >"$T/r1.json"
+printf '%s' '{"id":"r3","from":"x","body":"third-ok"}' >"$T/r3.json"
+ingest_in uC "$T/r1.json" >/dev/null 2>&1
+printf 'not json at all\n' >>"$T/uC/inbox.jsonl"
+ingest_in uC "$T/r3.json" >/dev/null 2>&1
+ur_err="$(tx uC recv 2>&1 >/dev/null)"
+ok "recv warns about inbox line 2" grep -qxF 'telex: skipping unreadable inbox line 2' <<<"$ur_err"
+fails "recv has no backtrace" grep -qE '\.rb:[0-9]' <<<"$ur_err"
+ok "recv advances the cursor past the bad line" grep -q 'no new messages' <<<"$(tx uC recv 2>&1)"
+ur_json="$(tx uC recv --all --json 2>/dev/null)"
+ok "recv --json output is only the two valid messages" test "$(ruby -rjson -e 'puts STDIN.readlines.map { |l| JSON.parse(l)["body"] }.join(",")' <<<"$ur_json")" = "first-ok,third-ok"
+printf '[1]\n' >>"$T/uC/inbox.jsonl"
+ok "recv --all warns for a non-object inbox line" grep -qxF 'telex: skipping unreadable inbox line 4' <<<"$(tx uC recv --all 2>&1 >/dev/null)"
+
+fresh_machine cfgA >/dev/null
+printf '[1,2]' >"$T/cfgA/config.json"
+fails "non-object config dies" tx cfgA flush
+cfg_err="$(tx cfgA flush 2>&1 >/dev/null)"
+ok "non-object config gives the re-run-init message" grep -qF 'is not valid JSON — re-run telex init' <<<"$cfg_err"
+fails "non-object config has no backtrace" grep -qE '\.rb:[0-9]' <<<"$cfg_err"
+printf 'garbage' >"$T/cfgA/config.json"
+ok "unparseable config gives the re-run-init message" grep -qF 'is not valid JSON — re-run telex init' <<<"$(tx cfgA flush 2>&1 >/dev/null)"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"
