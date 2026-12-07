@@ -83,6 +83,56 @@ def save_config(cfg)
   File.write(CONFIG_FILE, JSON.pretty_generate(cfg), perm: 0o600)
 end
 
+# Name of the temp file written next to DEST before it is renamed into place.
+# TELEX_TMP_SUFFIX is a test seam like TELEX_SSH: when set it replaces the pid in
+# the name so a test can predict it; nothing else sets it.
+def tmp_path_for(dest)
+  suffix = ENV["TELEX_TMP_SUFFIX"].to_s.empty? ? Process.pid.to_s : ENV["TELEX_TMP_SUFFIX"]
+  "#{dest}.#{suffix}.tmp"
+end
+
+# Writes DATA to a fresh 0600 temp file next to DEST and returns its path; the
+# caller renames it into place. Any stale entry at the temp name is unlinked
+# first (unlink never follows a symlink), then the file is created with
+# O_EXCL|O_NOFOLLOW so a planted symlink can never redirect the write. On any
+# failure the temp file is removed and the SystemCallError is raised.
+def write_temp(dest, data)
+  tmp = tmp_path_for(dest)
+  begin
+    begin
+      File.unlink(tmp)
+    rescue Errno::ENOENT
+      nil
+    end
+    File.open(tmp, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o600) do |f|
+      f.write(data)
+      f.flush
+      f.fsync
+    end
+  rescue SystemCallError
+    remove_temp(tmp)
+    raise
+  end
+  tmp
+end
+
+def remove_temp(tmp)
+  File.unlink(tmp) if tmp
+rescue SystemCallError
+  nil
+end
+
+# write_temp then rename onto DEST.
+def write_atomic(dest, data)
+  tmp = write_temp(dest, data)
+  begin
+    File.rename(tmp, dest)
+  rescue SystemCallError
+    remove_temp(tmp)
+    raise
+  end
+end
+
 # Text printed for humans may come from the peer: replace C0 controls (except
 # newline and tab), DEL and C1 controls with "?" so it cannot drive the
 # terminal. Never used on --json output or stored data.
@@ -114,6 +164,7 @@ end
 # with "-"; the value is nil otherwise). Returns [[[name, value], ...], rest]:
 # the options in the order given, then the positional arguments.
 def parse_args(args, spec, help_anywhere = true)
+  help_requested?(args, spec) if help_anywhere
   pairs = []
   rest = []
   i = 0
@@ -157,6 +208,26 @@ def parse_args(args, spec, help_anywhere = true)
     end
   end
   [pairs, rest]
+end
+
+# Prints the usage and exits 0 if -h / --help appears before a bare "--" and not
+# as the value of a value option (`--name --help` names someone "--help"). Run
+# before anything else is parsed, so help wins over every other option error.
+def help_requested?(args, spec)
+  i = 0
+  while i < args.length
+    a = args[i]
+    i += 1
+    break if a == "--"
+
+    if a == "-h" || a == "--help"
+      puts USAGE
+      exit 0
+    elsif a.start_with?("--") && !a.include?("=") && spec[a] == :value
+      i += 1 # the next argument is this option's value, whatever it looks like
+    end
+  end
+  false
 end
 
 # For commands that take nothing: -h / --help print the usage, anything else dies.
@@ -430,10 +501,19 @@ def queue_outbox(envelope)
   end
 end
 
+# The envelope in one outbox line, or nil if the line is unreadable. An entry
+# whose id is not a non-blank String is unreadable too: delivery and removal go
+# by id, so such an entry could never be told apart from, or taken off the
+# outbox after, a delivery.
+def outbox_entry(line)
+  e = parse_object(line)
+  e if e && !blank_string?(e["id"])
+end
+
 # Number of readable entries waiting in the outbox. Unreadable lines are not
 # messages: they are never delivered and never block anything.
 def outbox_pending
-  with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }.count { |l| parse_object(l) }
+  with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }.count { |l| outbox_entry(l) }
 end
 
 # One pass over the outbox: delivers queued messages in order, stopping at the
@@ -449,7 +529,7 @@ def flush_outbox(cfg, quiet: false)
   delivered_ids = []
   blocked = false
   lines.each_with_index do |line, i|
-    envelope = parse_object(line)
+    envelope = outbox_entry(line)
     if envelope.nil?
       warn "telex: skipping unreadable outbox line #{i + 1}"
       next
@@ -466,26 +546,36 @@ def flush_outbox(cfg, quiet: false)
   with_outbox_lock do
     current = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : []
     keep = current.reject do |l|
-      id = parse_object(l)&.fetch("id", nil)
-      !id.nil? && delivered_ids.include?(id)
+      e = outbox_entry(l)
+      !e.nil? && delivered_ids.include?(e["id"])
     end
-    tmp = "#{OUTBOX_FILE}.#{Process.pid}.tmp"
-    File.write(tmp, keep.join, perm: 0o600)
-    File.rename(tmp, OUTBOX_FILE)
+    begin
+      write_atomic(OUTBOX_FILE, keep.join)
+    rescue SystemCallError => e
+      die "cannot use #{OUTBOX_FILE}: #{e.message}"
+    end
   end
   [delivered_ids.size, blocked]
 end
 
 # Called with flush.lock held. Repeats the pass while it delivered something and
 # readable entries are still waiting (a message queued by another process while
-# this one was working): stops when the outbox is empty or a pass is blocked.
-# Returns [delivered, blocked].
+# this one was working): stops when the outbox is empty, a pass is blocked, or a
+# pass did not strictly reduce the number of pending entries. That last test is
+# what makes the loop finite whatever the file holds: the count is a natural
+# number that must fall on every pass that continues. Returns [delivered, blocked].
 def drain_outbox(cfg, quiet: false)
   total = 0
+  pending = outbox_pending
   loop do
     n, blocked = flush_outbox(cfg, quiet: quiet)
     total += n
-    return [total, blocked] if blocked || n.zero? || outbox_pending.zero?
+    return [total, blocked] if blocked || n.zero?
+
+    left = outbox_pending
+    return [total, false] if left.zero? || left >= pending
+
+    pending = left
   end
 end
 
@@ -493,11 +583,14 @@ end
 # that found the lock busy has queued its message and left, relying on the
 # holder to look again: so look again, and while readable entries are waiting
 # try the lock without blocking and drain. Stops when the outbox is empty, a
-# drain is blocked, or someone else holds the lock (they will look). Returns
-# how many messages it delivered.
+# drain is blocked, someone else holds the lock (they will look), or a drain
+# did not strictly reduce the pending count (so the loop is finite: the count
+# must fall on every iteration that continues). Returns how many messages it
+# delivered.
 def drain_after_unlock(cfg, quiet: false)
   total = 0
-  while outbox_pending.positive?
+  pending = outbox_pending
+  while pending.positive?
     blocked = false
     got = with_flush_lock do |locked|
       next false unless locked
@@ -507,6 +600,11 @@ def drain_after_unlock(cfg, quiet: false)
       true
     end
     break if !got || blocked
+
+    left = outbox_pending
+    break if left >= pending
+
+    pending = left
   end
   total
 end
@@ -635,7 +733,7 @@ def cmd_send(args)
 end
 
 def outbox_has_id?(id)
-  with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }.any? { |l| parse_object(l)&.fetch("id", nil) == id }
+  with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }.any? { |l| outbox_entry(l)&.fetch("id") == id }
 end
 
 # --- flush / outbox ---------------------------------------------------------
@@ -651,7 +749,7 @@ def cmd_flush(args)
     delivered, blocked = drain_outbox(cfg)
   end
   delivered += drain_after_unlock(cfg) unless blocked
-  pending = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE).size : 0
+  pending = outbox_pending
   puts "telex flush: delivered #{delivered}, #{pending} still pending" if delivered.zero? || pending.positive?
 end
 
@@ -661,7 +759,7 @@ def cmd_outbox(args)
   return puts("(outbox empty)") if lines.empty?
 
   lines.each_with_index do |line, i|
-    e = parse_object(line)
+    e = outbox_entry(line)
     if e.nil?
       puts "(unreadable line #{i + 1})"
       next
@@ -676,10 +774,32 @@ end
 # The recv cursor: how many complete inbox lines have been shown. It is written
 # atomically (temp file, 0600, then rename) so a reader never sees half a number
 # and a crash never leaves it empty.
+#
+# Only a regular file is ever opened (a FIFO would block the read for ever while
+# state.lock is held): lstat first, then NONBLOCK|NOFOLLOW in case the entry is
+# swapped in between, and the opened handle is checked again.
 def cursor_read
-  File.exist?(STATE_FILE) ? File.read(STATE_FILE).strip.to_i : 0
+  not_regular_state! unless File.lstat(STATE_FILE).file?
+
+  File.open(STATE_FILE, File::RDONLY | File::NONBLOCK | File::NOFOLLOW) do |f|
+    not_regular_state! unless f.stat.file?
+    f.read.to_s.strip.to_i
+  end
 rescue Errno::ENOENT
   0
+end
+
+def not_regular_state!
+  raise SystemCallError.new("not a regular file", Errno::EINVAL::Errno)
+end
+
+# What a cursor means for an inbox of COUNT complete lines. A cursor beyond the
+# inbox (shortened behind recv's back, or a stale hand-edited state file) cannot
+# be trusted, and taking it literally would hide the first messages that arrive
+# before the inbox regrows past it. So it counts as 0: what is there is shown
+# again (delivery is at-least-once) and the cursor is then written normally.
+def effective_cursor(cursor, count)
+  cursor.between?(0, count) ? cursor : 0
 end
 
 def cursor_get
@@ -690,17 +810,7 @@ end
 
 def cursor_set(n)
   ensure_config_dir
-  tmp = "#{STATE_FILE}.#{Process.pid}.tmp"
-  begin
-    File.open(tmp, File::WRONLY | File::CREAT | File::TRUNC, 0o600) do |f|
-      f.write(n.to_s)
-      f.flush
-      f.fsync
-    end
-    File.rename(tmp, STATE_FILE)
-  ensure
-    File.delete(tmp) if File.exist?(tmp)
-  end
+  write_atomic(STATE_FILE, n.to_s)
 rescue SystemCallError => e
   die "cannot use #{STATE_FILE}: #{e.message}"
 end
@@ -820,14 +930,9 @@ def recv_print(show_all, as_json, save_dir)
   start = 0
   unless show_all
     cursor = cursor_get
-    # A cursor beyond the complete lines (inbox shortened behind recv's back, or
-    # a stale hand-edited state file) is taken to mean "everything that is
-    # there has been read" and is repaired to the line count. Taking it
-    # literally would skip every message that arrives until the inbox regrows
-    # past it; taking it as 0 would replay the whole inbox. Messages that
-    # arrive afterwards are therefore never lost.
-    start = cursor.clamp(0, lines.length)
-    cursor_set(start) if start != cursor
+    # A cursor beyond the complete lines is not trusted (see effective_cursor):
+    # recv starts from 0, and the cursor is written after what it shows.
+    start = effective_cursor(cursor, lines.length)
   end
   new_lines = lines[start..] || []
 
@@ -894,19 +999,13 @@ def cmd_compact(args)
       with_locked_inbox(File::RDWR | File::CREAT, File::LOCK_EX) do |f|
         lines = f.binmode.read.to_s.lines
         torn = lines.pop if lines.last && !lines.last.end_with?("\n")
-        read_count = [cursor_get, lines.size].min
+        read_count = effective_cursor(cursor_get, lines.size)
         kept = [keep, read_count].min
         removed = read_count - kept
         tmp = nil
         begin
           if removed.positive?
-            tmp = "#{INBOX_FILE}.#{Process.pid}.tmp"
-            File.open(tmp, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |t|
-              t.write(lines[removed..].join)
-              t.write(torn) if torn
-              t.flush
-              t.fsync
-            end
+            tmp = write_temp(INBOX_FILE, lines[removed..].join + torn.to_s)
           end
           # The cursor is written first, then the inbox is replaced: a failure or
           # kill in between leaves a cursor that is too small, which only shows
@@ -915,7 +1014,7 @@ def cmd_compact(args)
           cursor_set(kept)
           File.rename(tmp, INBOX_FILE) if tmp
         ensure
-          File.delete(tmp) if tmp && File.exist?(tmp)
+          remove_temp(tmp)
         end
       end
     end
@@ -988,7 +1087,7 @@ class InboxTail
     found = lines.index { |l| parse_object(l)&.fetch("id", nil) == @id }
     return found + 1 if found
 
-    cursor_read.clamp(0, lines.size)
+    effective_cursor(cursor_read, lines.size)
   end
 
   def last_id(lines)
@@ -1159,7 +1258,8 @@ USAGE = <<~TXT
         One poll pass for the /loop skill: flushes the outbox (skipped when
         another telex process is flushing), then checks the inbox. Exits 0 whether or not there was anything to send or
         read; exits non-zero only if telex is not initialised, the config is
-        invalid, the inbox cannot be read, or the remote command is not found.
+        invalid, the inbox cannot be read, a telex lock or state file cannot be
+        used, or the remote command is not found.
             /loop 1m /telex watch
 
     telex chat

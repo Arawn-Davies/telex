@@ -184,7 +184,10 @@ undelivered message(s)`: a new message never overtakes an older one. If
 another telex process is already flushing, the message is queued and that
 process delivers it (`send` warns that delivery was deferred). If the peer is
 unreachable it is queued, not dropped, and goes out on the next `send`,
-`flush`, `watch` or `chat` message. None of these warnings needs any action.
+`flush`, `watch` or `chat` message. These queued and deferred warnings
+normally need no action. If the same `ingest failed (exit N)` warning keeps
+repeating, though, the message at the head of the outbox is being rejected by
+the peer and every later `send` queues behind it: see Troubleshooting.
 
 `-h` / `--help` is help only as the first argument of `send`. Text that
 starts with a dash needs `--` before it: `telex send -- -h is a flag`.
@@ -230,7 +233,8 @@ files are not altered.
 flushes the outbox (skipped when another telex process is already flushing),
 then runs `recv`, and exits 0 whether or not there was anything to send or read (it exits
 non-zero only if telex is not initialised, the config is invalid, the inbox
-cannot be read, or the remote command is not found). Drive it with
+cannot be read, a telex lock or state file cannot be used, or the remote
+command is not found). Drive it with
 Claude Code's `/loop` skill:
 
 ```

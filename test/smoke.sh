@@ -1658,19 +1658,26 @@ tx ccE compact --keep 4 >/dev/null 2>&1
 ok "a cursor write leaves no temp file in the config dir" test -z "$(ls "$T"/ccE | grep '\.tmp$')"
 ok "the cursor file is 0600 after an atomic write" mode_is 600 "$T/ccE/state"
 
-# a cursor beyond the complete lines is treated as the number of complete lines
+# a cursor beyond the complete lines is not trusted: everything that is there is shown again (at-least-once)
 cp_seed ccF 3 99
 cc_out="$(tx ccF recv 2>&1)"
-ok "a cursor beyond the inbox shows nothing old" grep -q 'no new messages' <<<"$cc_out"
-ok "recv repairs the oversized cursor" test "$(cat "$T/ccF/state")" = "3"
+ok "a cursor beyond the inbox re-shows what is there" test "$(grep -c 'body c' <<<"$cc_out")" = "3"
+ok "recv writes the cursor normally after an oversized one" test "$(cat "$T/ccF/state")" = "3"
 printf '%s' '{"id":"ccf-new","from":"x","body":"CCF-NEW"}' | tx ccF ingest >/dev/null 2>&1
-ok "a message ingested after the repair is shown" grep -q 'CCF-NEW' <<<"$(tx ccF recv 2>&1)"
+cc_out="$(tx ccF recv 2>&1)"
+ok "a message ingested after the repair is shown" grep -q 'CCF-NEW' <<<"$cc_out"
+ok "and the old ones are not shown again" test "$(grep -c 'body c' <<<"$cc_out")" = "0"
 cp_seed ccG 3 99
 ok "recv --all ignores the oversized cursor" test "$(tx ccG recv --all --json 2>&1 | grep -c '"id":"c')" = "3"
 ok "recv --all leaves the oversized cursor alone" test "$(cat "$T/ccG/state")" = "99"
 tx ccG recv >/dev/null 2>&1
 printf '%s' '{"id":"ccg-new","from":"x","body":"CCG-NEW"}' | tx ccG ingest >/dev/null 2>&1
 ok "plain recv then ingest shows the new message" grep -q 'CCG-NEW' <<<"$(tx ccG recv 2>&1)"
+cp_seed ccH 5 99
+cc_out="$(tx ccH compact --keep 0 2>&1)"
+ok "compact with an oversized cursor treats nothing as read" test "$cc_out" = "telex compact: removed 0, kept 0"
+ok "compact with an oversized cursor keeps the inbox" test "$(inbox_lines ccH)" = "5"
+ok "compact with an oversized cursor resets the cursor to 0" test "$(cat "$T/ccH/state")" = "0"
 
 # ---- F5: the chat tailer does not lose a message that arrives in the same poll as a compaction
 # swap_inbox HOME HELD NEWCONTENT: hold the inbox lock, then (as compact does) write the cursor and rename a new inbox into place
@@ -1846,12 +1853,132 @@ ok "SKILL.md explains the queued-behind and flushing warnings" grep -q 'queued b
 ok "README says recv --all is safe to page" grep -q 'safe to page' "$ROOT/README.md"
 }
 
+part_p24() {
+# ---- G1: an outbox entry without a usable id is an unreadable line, and the drain terminates
+g1_names=(missing null empty blank number)
+g1_forms=('' ',"id":null' ',"id":""' ',"id":"  "' ',"id":5')
+g1_send() { printf '%s' 'G1-SEND' | tx "$1" send -; }
+for gi in 0 1 2 3 4; do
+  for gc in flush watch send; do
+    n="g1${gc}${gi}"
+    fresh_machine "$n" >/dev/null
+    fresh_machine "${n}P" >/dev/null
+    tx "$n" init --peer user@host --name a >/dev/null 2>&1
+    tx "${n}P" init --peer x@y --name p >/dev/null 2>&1
+    printf '%s\n%s\n' "{\"from\":\"a\",\"at\":\"t\",\"type\":\"message\",\"body\":\"NO-ID-ENTRY\"${g1_forms[$gi]}}" \
+      '{"id":"ok1","from":"a","at":"t","type":"message","body":"NORMAL-OK"}' >"$T/$n/outbox.jsonl"
+    export FAKE_PEER_HOME="$T/${n}P"
+    d="id ${g1_names[$gi]}, $gc"
+    if [ "$gc" = send ]; then run_bounded 15 "$T/$n.out" g1_send "$n"; else run_bounded 15 "$T/$n.out" tx "$n" "$gc"; fi
+    g1_rc=$?
+    ok "[$d] terminates and exits 0" test "$g1_rc" = "0"
+    ok "[$d] the peer got no copy of the id-less entry" test "$(body_count "${n}P" inbox NO-ID-ENTRY)" = "0"
+    ok "[$d] the entry is still in the outbox" test "$(grep -c NO-ID-ENTRY "$T/$n/outbox.jsonl")" = "1"
+    ok "[$d] the normal queued message was delivered once" test "$(body_count "${n}P" inbox NORMAL-OK)" = "1"
+    ok "[$d] the entry is warned about as unreadable" grep -qx 'telex: skipping unreadable outbox line 1' "$T/$n.out"
+    ok "[$d] outbox lists it as unreadable" grep -qx '(unreadable line 1)' <(tx "$n" outbox 2>&1)
+    fails "[$d] it is not counted as pending" grep -q 'still pending' "$T/$n.out"
+    if [ "$gc" = send ]; then
+      ok "[$d] the sent message was delivered once" test "$(body_count "${n}P" inbox G1-SEND)" = "1"
+      fails "[$d] send did not queue behind it" grep -q 'queued behind' "$T/$n.out"
+    fi
+  done
+done
+unset FAKE_PEER_HOME
+
+# ---- G2: a cursor beyond the inbox shows the first message that arrives
+cp_seed g2A 5 5
+: >"$T/g2A/inbox.jsonl"
+printf '%s' '{"id":"g2n","from":"x","body":"G2-NEW"}' | tx g2A ingest >/dev/null 2>&1
+ok "an inbox truncated below the cursor still shows the next message" grep -q 'G2-NEW' <<<"$(tx g2A recv 2>&1)"
+
+# ---- G3 / G4: docs
+ok "README says repeating ingest-failed warnings need action" grep -q 'keeps repeating' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "SKILL.md says repeating ingest-failed warnings need the user told" grep -q 'keeps repeating' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
+fails "SKILL.md no longer says an outbox warning always goes out by itself" grep -q 'will go out by itself' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
+ok "usage names the lock or state file cause for watch" grep -q 'lock or state file' <(tx g2A help 2>&1)
+ok "README names the lock or state file cause for watch" grep -q 'lock or state file' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+
+# ---- G5: a FIFO, directory or symlink at the state path is a one-line error, never a hang
+g5_one() { [ "$(grep -c '' "$1")" = "1" ] && grep -q "^telex: cannot use $2" "$1"; }
+for g5k in fifo dir symlink; do
+  n="g5$g5k"
+  fresh_machine "$n" >/dev/null
+  tx "$n" init --peer user@host --name a >/dev/null 2>&1
+  rm -f "$T/$n/state"
+  case "$g5k" in
+    fifo) mkfifo "$T/$n/state" ;;
+    dir) mkdir "$T/$n/state" ;;
+    symlink) printf '%s' 3 >"$T/$n.target"; ln -s "$T/$n.target" "$T/$n/state" ;;
+  esac
+  printf '%s\n' '{"id":"g5x","from":"x","body":"G5","type":"message"}' >"$T/$n/inbox.jsonl"
+  for gc in recv compact watch; do
+    run_bounded 10 "$T/$n.$gc" tx "$n" "$gc"
+    g5_rc=$?
+    ok "$gc with a $g5k at state exits 1 without hanging" test "$g5_rc" = "1"
+    ok "$gc with a $g5k at state is one 'cannot use' line" g5_one "$T/$n.$gc" "$T/$n/state"
+  done
+done
+ok "the symlink target was not touched" test "$(cat "$T/g5symlink.target")" = "3"
+
+# ---- G6: --help wins over other option errors
+for g6 in "init --bogus --help" "init --peer u@h --bogus -h" "recv --bogus --help" "recv --save-patches --bogus -h"; do
+  # shellcheck disable=SC2086
+  g6_out="$(tx g2A $g6 2>&1 </dev/null)"
+  g6_rc=$?
+  ok "'$g6' prints usage and exits 0" test "$g6_rc" = "0" -a "$(grep -c '^Usage:' <<<"$g6_out")" = "1"
+done
+fresh_machine g6A >/dev/null
+tx g6A init --name --help --peer u@h >/dev/null 2>&1
+ok "init --name --help takes --help as the name" test "$(json_get "$T/g6A/config.json" name 2>/dev/null)" = "--help"
+fresh_machine g6B >/dev/null
+tx g6B init --name=--help --peer u@h >/dev/null 2>&1
+ok "init --name=--help takes --help as the name" test "$(json_get "$T/g6B/config.json" name 2>/dev/null)" = "--help"
+fresh_machine g6C >/dev/null
+fails "init -- --help does not print help" tx g6C init -- --help
+ok "init --bogus -- --help is still an error" test "$(tx g6C init --bogus -- --help >/dev/null 2>&1; echo $?)" = "1"
+ok "send still takes -h only as its first argument" test "$(tx g2A send hello --help >/dev/null 2>&1; echo $?)" = "1"
+
+# ---- G7: temp files are created fresh, never through a planted symlink
+g7_plant() { # HOME NAMES...: symlinks at the predicted temp names, all pointing at the victim
+  local h="$1"
+  shift
+  local f
+  for f in "$@"; do ln -s "$T/g7.victim" "$T/$h/$f.sfx.tmp"; done
+}
+printf '%s' VICTIM >"$T/g7.victim"
+cp_seed g7A 5 5
+g7_plant g7A state inbox.jsonl
+g7_out="$(TELEX_TMP_SUFFIX=sfx tx g7A compact --keep 2 2>&1)"
+g7_rc=$?
+ok "compact succeeds with symlinks planted at its temp names" test "$g7_rc" = "0" -a "$g7_out" = "telex compact: removed 3, kept 2"
+ok "compact left the victim alone" test "$(cat "$T/g7.victim")" = "VICTIM"
+ok "compact consumed the planted temp names" test ! -L "$T/g7A/state.sfx.tmp" -a ! -L "$T/g7A/inbox.jsonl.sfx.tmp"
+ok "compact wrote the cursor and the inbox" test "$(cat "$T/g7A/state")" = "2" -a "$(inbox_lines g7A)" = "2"
+fresh_machine g7B >/dev/null
+fresh_machine g7BP >/dev/null
+tx g7B init --peer user@host --name a >/dev/null 2>&1
+tx g7BP init --peer x@y --name p >/dev/null 2>&1
+printf '%s\n' '{"id":"g7o1","from":"a","at":"t","type":"message","body":"G7-O1"}' '{"id":"g7o2","from":"a","at":"t","type":"message","body":"G7-O2"}' >"$T/g7B/outbox.jsonl"
+g7_plant g7B outbox.jsonl
+FAKE_PEER_HOME="$T/g7BP" TELEX_TMP_SUFFIX=sfx tx g7B flush >/dev/null 2>&1
+g7_rc=$?
+ok "flush succeeds with a symlink planted at the outbox temp name" test "$g7_rc" = "0" -a "$(body_count g7BP inbox G7-O1)" = "1"
+ok "flush left the victim alone" test "$(cat "$T/g7.victim")" = "VICTIM"
+ok "flush rewrote the outbox as a regular file" test -f "$T/g7B/outbox.jsonl" -a ! -L "$T/g7B/outbox.jsonl" -a ! -L "$T/g7B/outbox.jsonl.sfx.tmp"
+cp_seed g7C 2 0
+g7_plant g7C state
+g7_rc=$(TELEX_TMP_SUFFIX=sfx tx g7C recv >/dev/null 2>&1; echo $?)
+ok "recv succeeds with a symlink planted at the state temp name" test "$g7_rc" = "0" -a "$(cat "$T/g7C/state")" = "2" -a ! -L "$T/g7C/state.sfx.tmp"
+ok "recv left the victim alone" test "$(cat "$T/g7.victim")" = "VICTIM"
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24"
 # parts that take longest start first
 SLOW_FIRST="p22 p21 p02 p17 p18 p19 p15 p13 p10"
 

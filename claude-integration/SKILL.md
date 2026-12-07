@@ -161,8 +161,11 @@ doesn't replace an active `/loop`.
 
 - A `send` warning that it was "queued behind N undelivered message(s)" or
   that "another telex process is flushing the outbox" only means the message
-  was queued to keep delivery in order and will go out by itself; nothing
-  needs doing.
+  was queued to keep delivery in order and will normally go out by itself;
+  nothing needs doing. If the same `ingest failed (exit N)` warning keeps
+  repeating, the message at the head of the outbox is being rejected and
+  everything behind it is stuck: tell the user and point them at the README
+  troubleshooting entry for `ingest failed`; do not edit the outbox yourself.
 - `telex outbox` before assuming a message got through: an unreachable
   peer means it's queued, not lost, but it's still undelivered until
   flushed. `send` refuses a message over 8 MiB (8388608 bytes) outright, so split
