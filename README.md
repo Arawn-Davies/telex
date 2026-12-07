@@ -196,6 +196,15 @@ telex recv --save-patches DIR       # also write patch messages to DIR/<id>.patc
                                     # are never followed)
 ```
 
+**Trim the inbox.** The inbox only ever grows. `telex compact [--keep N]` is
+manual: nothing runs it for you. It removes messages you have already read
+(those before the `recv` cursor) except the newest N of them (default 1000),
+keeps every unread message, resets the cursor to match, and prints
+`telex compact: removed X, kept Y` (Y counts the read messages kept). The
+kept messages preserve de-dupe for late retries: an id older than the kept
+window loses de-dupe protection, so a late retry of it would be accepted
+again.
+
 In the human-readable output of `recv`, `chat` and `outbox`, control characters
 (except newline and tab) are shown as `?`. `--json` output and saved patch
 files are not altered.

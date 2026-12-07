@@ -41,6 +41,9 @@ telex send ("<text>" | -) [--type message|patch|prompt]
 telex send --patch <file>          # shorthand for --type patch
 telex send --diff                  # shorthand: body = `git diff` here
 telex recv [--all] [--json] [--save-patches DIR]
+telex compact [--keep N]           # manual inbox trim: drops old READ messages, keeps
+                                   # the newest N (default 1000); ids older than that
+                                   # window lose de-dupe protection. Nothing runs it for you.
 telex watch                        # one poll pass: flush outbox + check inbox
 telex flush                        # retry queued/undelivered messages
 telex outbox                       # list what's still queued

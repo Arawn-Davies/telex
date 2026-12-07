@@ -194,6 +194,34 @@ def cmd_init(args)
   puts "telex initialized: name=#{opts[:name]} peer=#{opts[:peer]}"
 end
 
+# --- inbox access --------------------------------------------------------------
+# `compact` replaces the inbox file with a rename, so a process that opened the
+# old file and then waited for its flock would be holding an orphaned inode:
+# appending to it would lose the message. Everything that locks the inbox goes
+# through here: once the lock is held, the open handle must still be the file at
+# INBOX_FILE (same device and inode), otherwise it is closed and reopened.
+
+INBOX_OPEN_ATTEMPTS = 5
+
+def with_locked_inbox(flags, lock_type)
+  INBOX_OPEN_ATTEMPTS.times do
+    f = File.open(INBOX_FILE, flags, 0o600)
+    begin
+      f.flock(lock_type)
+      current = begin
+        File.stat(INBOX_FILE)
+      rescue Errno::ENOENT
+        nil
+      end
+      mine = f.stat
+      return yield(f) if current && mine.ino == current.ino && mine.dev == current.dev
+    ensure
+      f.close unless f.closed?
+    end
+  end
+  die "inbox #{INBOX_FILE} keeps being replaced — try again"
+end
+
 # --- ingest -----------------------------------------------------------------
 # Receiving end of delivery: reads one JSON envelope on stdin, de-dupes by id
 # and appends to the inbox under one exclusive lock. Needs no config.
@@ -235,8 +263,7 @@ def cmd_ingest(args)
   duplicate = false
 
   ensure_config_dir
-  File.open(INBOX_FILE, File::RDWR | File::CREAT | File::APPEND, 0o600) do |f|
-    f.flock(File::LOCK_EX)
+  with_locked_inbox(File::RDWR | File::CREAT | File::APPEND, File::LOCK_EX) do |f|
     f.rewind
     f.each_line do |line|
       if (JSON.parse(line)["id"] rescue nil) == id
@@ -609,11 +636,10 @@ end
 def read_inbox_lines
   return [] unless File.exist?(INBOX_FILE)
 
-  lines = File.open(INBOX_FILE, "r") do |f|
-    f.flock(File::LOCK_SH)
-    f.readlines
-  end
+  lines = with_locked_inbox(File::RDONLY, File::LOCK_SH, &:readlines)
   lines.select { |l| l.end_with?("\n") }
+rescue Errno::ENOENT
+  []
 end
 
 def read_inbox_lines_or_die
@@ -697,6 +723,52 @@ def cmd_recv(args)
   end
 end
 
+# --- compact ------------------------------------------------------------------
+# Manual only: nothing compacts the inbox automatically. Removes already-read
+# lines (those before the recv cursor) except the newest N, keeps every unread
+# line, and sets the cursor to the number of kept read lines. ids that have
+# aged out of the kept window are no longer de-duped by ingest.
+
+DEFAULT_KEEP = 1000
+
+def cmd_compact(args)
+  keep = DEFAULT_KEEP
+  pairs, rest = parse_args(args, "--keep" => :value)
+  pairs.each do |_, v|
+    die "--keep must be a non-negative integer (got: #{v})" unless v.match?(/\A\d+\z/)
+    keep = v.to_i
+  end
+  die "compact takes no arguments (got: #{rest.join(" ")})" unless rest.empty?
+  load_config
+
+  removed = kept = 0
+  with_state_lock do
+    with_locked_inbox(File::RDWR | File::CREAT, File::LOCK_EX) do |f|
+      lines = f.binmode.read.to_s.lines
+      torn = lines.pop if lines.last && !lines.last.end_with?("\n")
+      read_count = [cursor_get, lines.size].min
+      kept = [keep, read_count].min
+      removed = read_count - kept
+      if removed.positive?
+        tmp = "#{INBOX_FILE}.#{Process.pid}.tmp"
+        begin
+          File.open(tmp, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |t|
+            t.write(lines[removed..].join)
+            t.write(torn) if torn
+            t.flush
+            t.fsync
+          end
+          File.rename(tmp, INBOX_FILE)
+        ensure
+          File.delete(tmp) if File.exist?(tmp)
+        end
+      end
+      cursor_set(kept)
+    end
+  end
+  puts "telex compact: removed #{removed}, kept #{kept}"
+end
+
 def cmd_watch(args)
   no_arguments!("watch", args)
   cfg = load_config
@@ -733,6 +805,10 @@ def chat_session
         read_inbox_lines
       rescue SystemCallError
         next # unreadable right now: skip this poll
+      end
+      if lines.size < last_size # the inbox was compacted: resync, neither replay nor go silent
+        last_size = lines.size
+        next
       end
       next unless lines.size > last_size
 
@@ -837,6 +913,14 @@ USAGE = <<~TXT
         patch-typed message straight to a .patch file (DIR is required; a name
         clash with different content becomes <id>-2.patch, -3, ...).
 
+    telex compact [--keep N]
+        Manual inbox housekeeping; nothing runs it for you. Removes messages
+        you have already read (those before the recv cursor) except the
+        newest N of them (default 1000), keeps every unread message, and
+        prints "telex compact: removed X, kept Y" (Y counts the read
+        messages kept). A message id older than the kept window is
+        no longer de-duped: a late retry of it would be accepted again.
+
     telex watch
         One poll pass for the /loop skill: flushes the outbox, then checks
         the inbox. Exits 0 whether or not there was anything to send or
@@ -860,6 +944,7 @@ def main
   when "flush" then cmd_flush(ARGV)
   when "outbox" then cmd_outbox(ARGV)
   when "recv" then cmd_recv(ARGV)
+  when "compact" then cmd_compact(ARGV)
   when "watch" then cmd_watch(ARGV)
   when "chat" then cmd_chat(ARGV)
   when "-h", "--help", "help", nil then puts USAGE

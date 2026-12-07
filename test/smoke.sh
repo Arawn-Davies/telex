@@ -1200,6 +1200,178 @@ wait "$fl_holder"
 tx flA flush >/dev/null 2>&1
 unset FAKE_PEER_HOME
 
+# ---- P4: telex compact [--keep N]
+# cp_seed MACHINE N CURSOR: an initialised machine whose inbox holds ids c1..cN, cursor CURSOR
+cp_seed() {
+  fresh_machine "$1" >/dev/null
+  tx "$1" init --peer user@host --name "$1" >/dev/null 2>&1
+  ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], (1..ARGV[1].to_i).map { |i| JSON.generate("id" => "c#{i}", "from" => "x", "at" => "t", "received_at" => "t", "type" => "message", "body" => "body c#{i}") + "\n" }.join)' "$T/$1/inbox.jsonl" "$2"
+  printf '%s' "$3" >"$T/$1/state"
+}
+inbox_ids() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| (JSON.parse(l)["id"] rescue "?") }.join(",")' "$T/$1/inbox.jsonl"; }
+
+cp_seed cpA 10 10
+cp_out="$(tx cpA compact --keep 3 2>&1)"
+cp_rc=$?
+ok "compact --keep 3 exits 0" test "$cp_rc" = "0"
+ok "compact reports removed 7, kept 3" test "$cp_out" = "telex compact: removed 7, kept 3"
+ok "compact kept the newest three read lines" test "$(inbox_ids cpA)" = "c8,c9,c10"
+ok "compact set the cursor to the kept read lines" test "$(cat "$T/cpA/state")" = "3"
+ok "compact leaves the inbox 0600" mode_is 600 "$T/cpA/inbox.jsonl"
+ok "compact leaves state.lock 0600" mode_is 600 "$T/cpA/state.lock"
+fails "compact leaves no temp file" ls "$T"/cpA/inbox.jsonl.* "$T"/cpA/*.tmp
+ok "recv after compact shows nothing new" grep -q 'no new messages' <<<"$(tx cpA recv 2>&1)"
+
+cp_seed cpB 10 6
+ok "compact with unread lines: removed 4, kept 2" test "$(tx cpB compact --keep=2 2>&1)" = "telex compact: removed 4, kept 2"
+ok "compact keeps every unread line" test "$(inbox_ids cpB)" = "c5,c6,c7,c8,c9,c10"
+ok "compact moved the cursor to the kept read lines" test "$(cat "$T/cpB/state")" = "2"
+cpb_recv="$(tx cpB recv --json 2>&1)"
+ok "the next recv shows exactly the unread messages" test "$(ruby -Eutf-8 -rjson -e 'puts STDIN.readlines.map { |l| JSON.parse(l)["id"] }.join(",")' <<<"$cpb_recv")" = "c7,c8,c9,c10"
+ok "and shows them only once" grep -q 'no new messages' <<<"$(tx cpB recv 2>&1)"
+
+cp_seed cpC 6 6
+ok "compact --keep 0 removes every read line" test "$(tx cpC compact --keep 0 2>&1)" = "telex compact: removed 6, kept 0"
+ok "compact --keep 0 empties a fully read inbox" test "$(inbox_lines cpC)" = "0"
+ok "compact --keep 0 resets the cursor" test "$(cat "$T/cpC/state")" = "0"
+
+cp_seed cpD 5 5
+cp_sum="$(cksum <"$T/cpD/inbox.jsonl")"
+ok "default keep is 1000: nothing removed from a small inbox" test "$(tx cpD compact 2>&1)" = "telex compact: removed 0, kept 5"
+ok "nothing removed leaves the inbox byte-identical" test "$(cksum <"$T/cpD/inbox.jsonl")" = "$cp_sum"
+cp_seed cpE 8 0
+ok "an all-unread inbox: removed 0, kept 0" test "$(tx cpE compact --keep 0 2>&1)" = "telex compact: removed 0, kept 0"
+ok "an all-unread inbox is untouched" test "$(inbox_lines cpE)" = "8"
+fresh_machine cpF >/dev/null
+tx cpF init --peer user@host --name cpf >/dev/null 2>&1
+ok "an empty inbox compacts to nothing" test "$(tx cpF compact 2>&1)" = "telex compact: removed 0, kept 0"
+
+# invalid --keep and arguments
+cp_seed cpG 4 4
+cp_sum="$(cksum <"$T/cpG/inbox.jsonl")"
+for kv in -1 abc 1.5 "" " 2" 1e3; do
+  kerr="$(tx cpG compact --keep "$kv" 2>&1 >/dev/null)"
+  krc=$?
+  ok "compact --keep '$kv' exits 1" test "$krc" = "1"
+  ok "compact --keep '$kv' is one telex: line" test "$(grep -c '' <<<"$kerr")" = "1" -a "$(grep -c '^telex: .*--keep' <<<"$kerr")" = "1"
+done
+fails "compact --keep with no value dies" tx cpG compact --keep
+ok "compact --keep= (empty) is rejected" grep -q '^telex: .*--keep' <<<"$(tx cpG compact --keep= 2>&1)"
+ok "invalid --keep left the inbox alone" test "$(cksum <"$T/cpG/inbox.jsonl")" = "$cp_sum"
+ok "compact with an argument is one clean line" grep -qxF 'telex: compact takes no arguments (got: x)' <<<"$(tx cpG compact x 2>&1)"
+ok "compact --bogus is an invalid option" grep -qxF 'telex: invalid option: --bogus' <<<"$(tx cpG compact --bogus 2>&1)"
+ok "compact --help prints the usage" test "$(tx cpG compact --help 2>&1)" = "$(tx cpG help 2>&1)"
+ok "the usage documents compact" grep -q '^  telex compact' <<<"$(tx cpG help 2>&1)"
+ok "uninitialised compact dies cleanly" grep -q '^telex: not initialized' <<<"$(tx cpNever compact 2>&1)"
+
+# de-dupe: a kept id is still rejected, a removed id is accepted again
+cp_seed cpH 5 5
+tx cpH compact --keep 2 >/dev/null 2>&1
+dup_kept="$(printf '%s' '{"id":"c5","body":"again"}' | tx cpH ingest 2>&1)"
+ok "a duplicate of a kept id is acked duplicate" grep -q '"duplicate":true' <<<"$dup_kept"
+ok "a duplicate of a kept id adds nothing" test "$(inbox_lines cpH)" = "2"
+dup_gone="$(printf '%s' '{"id":"c1","body":"again"}' | tx cpH ingest 2>&1)"
+ok "a duplicate of a removed id is accepted" test -n "$dup_gone" && ! grep -q 'duplicate' <<<"$dup_gone"
+ok "a duplicate of a removed id is appended" test "$(inbox_lines cpH)" = "3"
+
+# torn tail and unreadable lines
+cp_seed cpI 4 4
+printf 'not json\n' >"$T/cpI/inbox.jsonl.new"
+{ head -n 1 "$T/cpI/inbox.jsonl"; cat "$T/cpI/inbox.jsonl.new"; tail -n 3 "$T/cpI/inbox.jsonl"; printf '{"id":"torn","fr'; } >"$T/cpI/inbox.jsonl.mix"
+mv "$T/cpI/inbox.jsonl.mix" "$T/cpI/inbox.jsonl"
+rm -f "$T/cpI/inbox.jsonl.new"
+printf 5 >"$T/cpI/state"
+ok "compact with a torn tail: removed 3, kept 2" test "$(tx cpI compact --keep 2 2>&1)" = "telex compact: removed 3, kept 2"
+ok "the torn final line is kept as is" test "$(tail -c 16 "$T/cpI/inbox.jsonl")" = '{"id":"torn","fr'
+ok "the torn line has no trailing newline" test "$(tail -c 1 "$T/cpI/inbox.jsonl" | od -An -c | tr -d ' ')" = "r"
+ok "the unreadable read line was removed like any other" test "$(grep -c 'not json' "$T/cpI/inbox.jsonl")" = "0"
+ok "the cursor counts only the kept complete lines" test "$(cat "$T/cpI/state")" = "2"
+ok "recv still treats the torn tail as not yet complete" grep -q 'no new messages' <<<"$(tx cpI recv 2>&1)"
+printf 'dy":"after-torn"}\n' >>"$T/cpI/inbox.jsonl"
+ok "once the torn line completes it is unread and shown" test "$(tx cpI recv --json 2>&1 | grep -c '"id":"torn"')" = "1"
+
+# a process waiting on the old inode must follow the rename (deterministic)
+# holder: lock the inbox, rename NEWFILE over it, then release
+swap_holder() { # HOME HELD NEWCONTENT
+  ruby -Eutf-8 -e 'inbox = File.join(ARGV[0], "inbox.jsonl"); f = File.open(inbox, "r+"); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 1.2
+    tmp = inbox + ".swap"; File.write(tmp, ARGV[2], perm: 0o600); File.rename(tmp, inbox); f.flock(File::LOCK_UN)' "$1" "$2" "$3"
+}
+cp_seed cpJ 1 1
+rm -f "$T/cpJ.held"
+swap_holder "$T/cpJ" "$T/cpJ.held" '{"id":"base","from":"x","body":"NEWBASE"}
+' &
+cpj_holder=$!
+wait_for "$T/cpJ.held" held
+printf '%s' '{"id":"orph1","body":"must-not-be-lost"}' | tx cpJ ingest >"$T/cpJ.ack" 2>&1 &
+cpj_ingest=$!
+wait "$cpj_holder" "$cpj_ingest"
+ok "an ingest that waited across a rename is acked" grep -q '"ok":true' "$T/cpJ.ack"
+ok "an ingest that waited across a rename lands in the new inbox" test "$(inbox_ids cpJ)" = "base,orph1"
+
+cp_seed cpK 1 0
+rm -f "$T/cpK.held"
+swap_holder "$T/cpK" "$T/cpK.held" '{"id":"newer","from":"x","body":"NEW-CONTENT"}
+' &
+cpk_holder=$!
+wait_for "$T/cpK.held" held
+tx cpK recv --all >"$T/cpK.out" 2>&1 &
+cpk_recv=$!
+wait "$cpk_holder" "$cpk_recv"
+ok "a recv that waited across a rename reads the new inbox" grep -q 'NEW-CONTENT' "$T/cpK.out"
+fails "a recv that waited across a rename does not read the orphan" grep -q 'body c1' "$T/cpK.out"
+
+# compact waits for state.lock (lock order: state.lock, then the inbox lock)
+cp_seed cpL 4 4
+rm -f "$T/cpL.held"
+ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT, 0o600); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 1.2' "$T/cpL/state.lock" "$T/cpL.held" &
+cpl_holder=$!
+wait_for "$T/cpL.held" held
+tx cpL compact --keep 0 >"$T/cpL.out" 2>&1 &
+cpl_pid=$!
+sleep 0.5
+ok "compact waits while state.lock is held" kill -0 "$cpl_pid"
+wait "$cpl_holder" "$cpl_pid"
+ok "compact then ran" test "$(cat "$T/cpL.out")" = "telex compact: removed 4, kept 0"
+
+# the chat tailer survives a compaction
+cp_seed cpM 3 3
+{ wait_for "$T/cpM.out" 'telex chat: talking to'; tx cpM compact --keep 0 >/dev/null 2>&1; sleep 2.2; printf '%s' '{"id":"post","from":"x","body":"POST-COMPACT"}' | tx cpM ingest >/dev/null 2>&1; wait_for "$T/cpM.out" 'x: POST-COMPACT'; echo /quit; } | tx cpM chat >"$T/cpM.out" 2>&1
+ok "chat shows a message that arrives after a compaction" grep -qF 'x: POST-COMPACT' "$T/cpM.out"
+fails "chat does not replay old messages after a compaction" grep -qF 'body c' "$T/cpM.out"
+
+# many ingests racing repeated compactions: no message is lost to an orphaned inode
+fresh_machine cpN >/dev/null
+tx cpN init --peer user@host --name cpn >/dev/null 2>&1
+: >"$T/cpN.shown"
+for w in 1 2 3 4; do
+  ( for i in 1 2 3 4 5 6 7 8 9 10 11 12; do printf '{"id":"w%s-%s","body":"x"}' "$w" "$i" | tx cpN ingest >/dev/null 2>&1; done ) &
+done
+cp_workers="$(jobs -p | tr '\n' ' ')"
+cp_rounds=0
+while kill -0 $(jobs -p | head -1) 2>/dev/null && [ "$cp_rounds" -lt 200 ]; do
+  tx cpN recv --json >>"$T/cpN.shown" 2>/dev/null
+  tx cpN compact --keep 0 >/dev/null 2>&1
+  cp_rounds=$((cp_rounds + 1))
+done
+wait
+tx cpN recv --json >>"$T/cpN.shown" 2>/dev/null
+ok "compact ran while ingests were in flight" test "$cp_rounds" -ge 2
+cp_missing="$(ruby -Eutf-8 -rjson -e 'want = (1..4).flat_map { |w| (1..12).map { |i| "w#{w}-#{i}" } }
+  have = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] } + File.readlines(ARGV[1]).map { |l| (JSON.parse(l)["id"] rescue nil) }
+  puts((want - have).size)' "$T/cpN.shown" "$T/cpN/inbox.jsonl")"
+ok "no ingested id is missing from the inbox or the shown output" test "$cp_missing" = "0"
+ok "no id was shown twice" test "$(ruby -Eutf-8 -rjson -e 'ids = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }; puts ids.size - ids.uniq.size' "$T/cpN.shown")" = "0"
+
+# compact is documented as manual, with the de-dupe caveat, in USAGE, README and SKILL.md
+for df in "$ROOT/README.md" "$ROOT/claude-integration/SKILL.md"; do
+  ok "$(basename "$df") lists telex compact" grep -q 'telex compact' "$df"
+  ok "$(basename "$df") says compact is manual" grep -qi 'manual' <<<"$(grep -i -A6 'telex compact' "$df")"
+  ok "$(basename "$df") says old ids lose de-dupe protection" grep -qi 'de-dupe' <<<"$(grep -i -A8 'telex compact' "$df")"
+done
+help_compact="$(tx a help 2>&1 | sed -n '/^  telex compact/,/^  telex watch/p')"
+ok "usage says compact is manual" grep -qi 'manual' <<<"$help_compact"
+ok "usage says old ids lose de-dupe protection" grep -q 'no longer de-duped' <<<"$help_compact"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"
