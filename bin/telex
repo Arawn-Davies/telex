@@ -481,14 +481,14 @@ USAGE = <<~TXT
         non-interactively, so authentication must be by SSH key.
 
     telex send ("<text>" | -) [--type message|patch|prompt]
-        A message whose JSON envelope exceeds 8 MiB (8388608 bytes, the
-        peer's limit) is refused up front and is neither sent nor queued.
     telex send --patch <file>          # shorthand for --type patch
     telex send --diff                  # shorthand: body = `git diff` here
         Delivers by running `ssh <peer> telex ingest` with the message on
         stdin. If the peer is unreachable right now, the message is queued
         to a local outbox instead of being dropped; it retries automatically
-        on the next `send`, `flush`, or `watch`.
+        on the next `send`, `flush`, or `watch`. A message whose JSON
+        envelope exceeds 8 MiB (8388608 bytes, the peer's limit) is refused
+        up front and is neither sent nor queued.
 
     telex flush
         Retries everything in the outbox, in order, stopping at the first
