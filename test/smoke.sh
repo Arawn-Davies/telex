@@ -1140,7 +1140,7 @@ tx slA recv >/dev/null 2>&1
 ok "recv creates state.lock 0600" mode_is 600 "$T/slA/state.lock"
 rm -f "$T/slA/state.lock"
 (umask 022; tx slA recv --all >/dev/null 2>&1)
-ok "recv --all creates state.lock 0600 too" mode_is 600 "$T/slA/state.lock"
+fails "recv --all does not touch state.lock" test -e "$T/slA/state.lock"
 
 # deterministic: while another process holds state.lock, recv (all modes) waits
 printf '%s' '{"id":"sl1","body":"sl-unread"}' | tx slA ingest >/dev/null 2>&1
@@ -1154,11 +1154,11 @@ tx slA recv --all --json >"$T/sl.out2" 2>&1 &
 sl_p2=$!
 sleep 0.7
 ok "recv waits while state.lock is held" kill -0 "$sl_p1"
-ok "recv --all waits while state.lock is held" kill -0 "$sl_p2"
-ok "nothing was shown while the lock was held" test ! -s "$T/sl.out1" -a ! -s "$T/sl.out2"
+fails "recv --all does not wait for state.lock" kill -0 "$sl_p2"
+ok "recv --all showed its messages while the lock was held" grep -q 'sl-unread' "$T/sl.out2"
+ok "plain recv showed nothing while the lock was held" test ! -s "$T/sl.out1"
 wait "$sl_holder" "$sl_p1" "$sl_p2"
 ok "recv ran after the lock was released" grep -q 'sl-unread' "$T/sl.out1"
-ok "recv --all ran after the lock was released" grep -q 'sl-unread' "$T/sl.out2"
 
 # concurrent recvs never show a message twice (several rounds, three at once)
 fresh_machine sl2 >/dev/null
@@ -1584,14 +1584,181 @@ ok "the failed send was queued exactly once" test "$(body_count f3A outbox f3-ms
 unset FAKE_PEER_HOME
 }
 
+part_p22() {
+# ---- F4: compact never hides unread messages
+# state file unreadable: one line, nothing touched, every unread message still shown afterwards
+if [ "$(id -u)" != "0" ]; then
+  cp_seed ccA 10 6
+  chmod 000 "$T/ccA/state"
+  cc_err="$(tx ccA compact --keep 2 2>&1 >/dev/null)"
+  cc_rc=$?
+  chmod 600 "$T/ccA/state"
+  ok "compact with an unreadable state file exits 1" test "$cc_rc" = "1"
+  ok "compact with an unreadable state file is one telex: line" test "$(grep -c '' <<<"$cc_err")" = "1" -a "$(grep -c '^telex: ' <<<"$cc_err")" = "1"
+  fails "compact with an unreadable state file has no backtrace" grep -qE 'bin/telex:|\.rb:[0-9]' <<<"$cc_err"
+  ok "the failed compact left the inbox alone" test "$(inbox_lines ccA)" = "10"
+  ok "recv afterwards still shows every unread message" test "$(tx ccA recv --json 2>&1 | ruby -Eutf-8 -rjson -e 'puts STDIN.readlines.map { |l| JSON.parse(l)["id"] }.join(",")')" = "c7,c8,c9,c10"
+  # a config dir that cannot take new files
+  cp_seed ccB 10 6
+  chmod 500 "$T/ccB"
+  cc_err="$(tx ccB compact --keep 2 2>&1 >/dev/null)"
+  cc_rc=$?
+  chmod 700 "$T/ccB"
+  ok "compact in a read-only config dir exits 1" test "$cc_rc" = "1"
+  ok "compact in a read-only config dir is one telex: line" test "$(grep -c '' <<<"$cc_err")" = "1" -a "$(grep -c '^telex: ' <<<"$cc_err")" = "1"
+  ok "the failed compact left the inbox alone (read-only dir)" test "$(inbox_lines ccB)" = "10"
+  ok "recv afterwards still shows every unread message (read-only dir)" test "$(tx ccB recv --json 2>&1 | grep -c '"id":"c')" = "4"
+fi
+
+# the cursor is written before the inbox is replaced: a cursor write that fails must leave the inbox alone
+cc_inject() { # HOME FAILPATTERN ARGS...: run telex with File.write / File.rename failing for targets matching the state file
+  local h="$1"
+  shift
+  TELEX_HOME="$h" TELEX_BIN="$ROOT/bin/telex" ruby -Eutf-8 -e '
+    class << File
+      alias_method :__write, :write
+      alias_method :__rename, :rename
+      def write(path, *a, **k); raise Errno::EIO, path if path.to_s.end_with?("/state"); __write(path, *a, **k); end
+      def rename(from, to); raise Errno::EIO, to if to.to_s.end_with?("/state"); __rename(from, to); end
+    end
+    ARGV.replace(ARGV.drop(1))
+    load ENV["TELEX_BIN"]' "$@"
+}
+cp_seed ccC 10 6
+cc_err="$(cc_inject "$T/ccC" x compact --keep 2 2>&1 >/dev/null)"
+cc_rc=$?
+ok "compact whose cursor write fails exits 1" test "$cc_rc" = "1"
+ok "compact whose cursor write fails is one telex: line" test "$(grep -c '' <<<"$cc_err")" = "1" -a "$(grep -c '^telex: ' <<<"$cc_err")" = "1"
+ok "compact whose cursor write fails leaves the inbox unreplaced" test "$(inbox_lines ccC)" = "10"
+ok "compact whose cursor write fails leaves no temp file" test -z "$(ls "$T"/ccC | grep '\.tmp$')"
+ok "recv afterwards still shows every unread message (cursor write failed)" test "$(tx ccC recv --json 2>&1 | grep -c '"id":"c')" = "4"
+# the inbox rename fails after the cursor was written: only already-read messages come back
+cc_rename_fail() {
+  TELEX_HOME="$1" TELEX_BIN="$ROOT/bin/telex" ruby -Eutf-8 -e '
+    class << File
+      alias_method :__rename, :rename
+      def rename(from, to); raise Errno::EIO, to if to.to_s.end_with?("/inbox.jsonl"); __rename(from, to); end
+    end
+    ARGV.replace(%w[compact --keep 2])
+    load ENV["TELEX_BIN"]'
+}
+cp_seed ccD 10 6
+cc_err="$(cc_rename_fail "$T/ccD" 2>&1 >/dev/null)"
+cc_rc=$?
+ok "compact whose inbox rename fails exits 1" test "$cc_rc" = "1"
+ok "compact whose inbox rename fails is one telex: line" test "$(grep -c '' <<<"$cc_err")" = "1" -a "$(grep -c '^telex: ' <<<"$cc_err")" = "1"
+ok "the cursor was already moved to the kept read lines" test "$(cat "$T/ccD/state")" = "2"
+cc_shown="$(tx ccD recv --json 2>&1 | ruby -Eutf-8 -rjson -e 'puts STDIN.readlines.map { |l| JSON.parse(l)["id"] }.join(",")')"
+ok "recv shows every unread message and only re-shows read ones" test "$cc_shown" = "c3,c4,c5,c6,c7,c8,c9,c10"
+ok "no inbox temp file is left behind" test -z "$(ls "$T"/ccD | grep '\.tmp$')"
+cp_seed ccE 4 4
+tx ccE compact --keep 4 >/dev/null 2>&1
+ok "a cursor write leaves no temp file in the config dir" test -z "$(ls "$T"/ccE | grep '\.tmp$')"
+ok "the cursor file is 0600 after an atomic write" mode_is 600 "$T/ccE/state"
+
+# a cursor beyond the complete lines is treated as the number of complete lines
+cp_seed ccF 3 99
+cc_out="$(tx ccF recv 2>&1)"
+ok "a cursor beyond the inbox shows nothing old" grep -q 'no new messages' <<<"$cc_out"
+ok "recv repairs the oversized cursor" test "$(cat "$T/ccF/state")" = "3"
+printf '%s' '{"id":"ccf-new","from":"x","body":"CCF-NEW"}' | tx ccF ingest >/dev/null 2>&1
+ok "a message ingested after the repair is shown" grep -q 'CCF-NEW' <<<"$(tx ccF recv 2>&1)"
+cp_seed ccG 3 99
+ok "recv --all ignores the oversized cursor" test "$(tx ccG recv --all --json 2>&1 | grep -c '"id":"c')" = "3"
+ok "recv --all leaves the oversized cursor alone" test "$(cat "$T/ccG/state")" = "99"
+tx ccG recv >/dev/null 2>&1
+printf '%s' '{"id":"ccg-new","from":"x","body":"CCG-NEW"}' | tx ccG ingest >/dev/null 2>&1
+ok "plain recv then ingest shows the new message" grep -q 'CCG-NEW' <<<"$(tx ccG recv 2>&1)"
+
+# ---- F5: the chat tailer does not lose a message that arrives in the same poll as a compaction
+# swap_inbox HOME HELD NEWCONTENT: hold the inbox lock, then (as compact does) write the cursor and rename a new inbox into place
+tl_swap() {
+  ruby -Eutf-8 -e 'inbox = File.join(ARGV[0], "inbox.jsonl"); f = File.open(inbox, "r+"); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 1.6
+    File.write(File.join(ARGV[0], "state"), "0"); tmp = inbox + ".swap"; File.write(tmp, ARGV[2], perm: 0o600); File.rename(tmp, inbox); f.flock(File::LOCK_UN)' "$1" "$2" "$3"
+}
+cp_seed tlA 3 3
+rm -f "$T/tlA.held"
+{ wait_for "$T/tlA.out" 'telex chat: talking to'
+  tl_swap "$T/tlA" "$T/tlA.held" '{"id":"p1","from":"x","body":"POST-ONE"}
+' &
+  tl_h=$!
+  wait_for "$T/tlA.held" held
+  wait "$tl_h"
+  wait_for "$T/tlA.out" 'x: POST-ONE' 60
+  printf '%s' '{"id":"p2","from":"x","body":"POST-TWO"}' | tx tlA ingest >/dev/null 2>&1
+  wait_for "$T/tlA.out" 'x: POST-TWO' 60
+  echo /quit; } | tx tlA chat >"$T/tlA.out" 2>&1
+ok "chat shows the message that arrived in the same poll as the compaction" grep -qF 'x: POST-ONE' "$T/tlA.out"
+ok "chat shows that message exactly once" test "$(grep -cF 'x: POST-ONE' "$T/tlA.out")" = "1"
+ok "chat shows the next message exactly once" test "$(grep -cF 'x: POST-TWO' "$T/tlA.out")" = "1"
+fails "chat does not replay the old messages" grep -qF 'body c' "$T/tlA.out"
+
+# the real commands, back to back
+cp_seed tlB 3 3
+{ wait_for "$T/tlB.out" 'telex chat: talking to'
+  tx tlB compact --keep 0 >/dev/null 2>&1
+  printf '%s' '{"id":"p1","from":"x","body":"POST-ONE"}' | tx tlB ingest >/dev/null 2>&1
+  wait_for "$T/tlB.out" 'x: POST-ONE' 60
+  printf '%s' '{"id":"p2","from":"x","body":"POST-TWO"}' | tx tlB ingest >/dev/null 2>&1
+  wait_for "$T/tlB.out" 'x: POST-TWO' 60
+  echo /quit; } | tx tlB chat >"$T/tlB.out" 2>&1
+ok "compact then ingest with no delay: the message is shown once" test "$(grep -cF 'x: POST-ONE' "$T/tlB.out")" = "1"
+ok "and the next one is shown once" test "$(grep -cF 'x: POST-TWO' "$T/tlB.out")" = "1"
+
+# compaction that keeps lines: the id the tailer passed is found again, nothing is replayed
+cp_seed tlC 5 5
+{ wait_for "$T/tlC.out" 'telex chat: talking to'
+  tx tlC compact --keep 2 >/dev/null 2>&1
+  printf '%s' '{"id":"p1","from":"x","body":"POST-ONE"}' | tx tlC ingest >/dev/null 2>&1
+  wait_for "$T/tlC.out" 'x: POST-ONE' 60
+  echo /quit; } | tx tlC chat >"$T/tlC.out" 2>&1
+ok "compact --keep 2: the new message is shown once" test "$(grep -cF 'x: POST-ONE' "$T/tlC.out")" = "1"
+fails "compact --keep 2: kept lines are not replayed" grep -qF 'body c' "$T/tlC.out"
+
+# ---- F6: recv --all takes no state.lock
+fresh_machine rpA >/dev/null
+tx rpA init --peer user@host --name rpa >/dev/null 2>&1
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], (1..300).map { |i| JSON.generate("id" => "rp#{i}", "from" => "x", "at" => "t", "received_at" => "t", "type" => "message", "body" => "y" * 1000) + "\n" }.join)' "$T/rpA/inbox.jsonl"
+mkfifo "$T/rp.fifo"
+sleep 40 <>"$T/rp.fifo" &
+rp_rd=$!
+tx rpA recv --all >"$T/rp.fifo" 2>/dev/null &
+rp_wr=$!
+sleep 1
+ok "recv --all is stalled writing to a reader that never reads" kill -0 "$rp_wr"
+rp_hook() { echo '{}' | TELEX_HOME="$T/rpA" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py"; }
+run_bounded 12 "$T/rp.hook" rp_hook
+rp_rc=$?
+ok "the hook completes while recv --all is stalled" test "$rp_rc" = "0"
+ok "the hook delivered the unread messages" grep -q 'telex' "$T/rp.hook"
+printf '%s' '{"id":"rpx","from":"x","body":"RP-NEXT"}' | tx rpA ingest >/dev/null 2>&1
+run_bounded 8 "$T/rp.recv" tx rpA recv --json
+rp_rc=$?
+ok "plain recv completes while recv --all is stalled" test "$rp_rc" = "0"
+ok "plain recv showed the new message" grep -q 'RP-NEXT' "$T/rp.recv"
+run_bounded 8 "$T/rp.watch" tx rpA watch
+rp_rc=$?
+ok "watch completes while recv --all is stalled" test "$rp_rc" = "0"
+run_bounded 8 "$T/rp.compact" tx rpA compact --keep 0
+rp_rc=$?
+ok "compact completes while recv --all is stalled" test "$rp_rc" = "0"
+ok "recv --all was still stalled throughout" kill -0 "$rp_wr"
+kill "$rp_rd" 2>/dev/null
+rp_i=0
+while kill -0 "$rp_wr" 2>/dev/null && [ "$rp_i" -lt 50 ]; do sleep 0.1; rp_i=$((rp_i + 1)); done
+if kill -0 "$rp_wr" 2>/dev/null; then pkill -KILL -P "$rp_wr" 2>/dev/null; kill -KILL "$rp_wr" 2>/dev/null; fi
+wait 2>/dev/null
+ok "the stalled recv --all ended once its reader was gone" test "$rp_i" -lt 50
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22"
 # parts that take longest start first
-SLOW_FIRST="p21 p02 p17 p18 p19 p15 p13 p10"
+SLOW_FIRST="p22 p21 p02 p17 p18 p19 p15 p13 p10"
 
 if [ -n "$PART" ]; then
   "part_$PART"

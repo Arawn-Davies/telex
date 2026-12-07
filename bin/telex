@@ -651,13 +651,36 @@ end
 
 # --- recv / watch -----------------------------------------------------------
 
-def cursor_get
+# The recv cursor: how many complete inbox lines have been shown. It is written
+# atomically (temp file, 0600, then rename) so a reader never sees half a number
+# and a crash never leaves it empty.
+def cursor_read
   File.exist?(STATE_FILE) ? File.read(STATE_FILE).strip.to_i : 0
+rescue Errno::ENOENT
+  0
+end
+
+def cursor_get
+  cursor_read
+rescue SystemCallError => e
+  die "cannot use #{STATE_FILE}: #{e.message}"
 end
 
 def cursor_set(n)
   ensure_config_dir
-  File.write(STATE_FILE, n.to_s, perm: 0o600)
+  tmp = "#{STATE_FILE}.#{Process.pid}.tmp"
+  begin
+    File.open(tmp, File::WRONLY | File::CREAT | File::TRUNC, 0o600) do |f|
+      f.write(n.to_s)
+      f.flush
+      f.fsync
+    end
+    File.rename(tmp, STATE_FILE)
+  ensure
+    File.delete(tmp) if File.exist?(tmp)
+  end
+rescue SystemCallError => e
+  die "cannot use #{STATE_FILE}: #{e.message}"
 end
 
 # File name stem for a saved patch: the id with anything outside [A-Za-z0-9_-]
@@ -705,14 +728,22 @@ end
 
 # Complete (newline-terminated) lines of the inbox, read under a shared lock
 # so a concurrent ingest's write is never seen half-done. A final line with
-# no newline is an ingest still writing: it is left for the next call.
-def read_inbox_lines
-  return [] unless File.exist?(INBOX_FILE)
+# no newline is an ingest still writing: it is left for the next call. Returns
+# [lines, [dev, ino]]: the identity of the file that was read, so a caller can
+# tell when `compact` has replaced it.
+def read_inbox_snapshot
+  return [[], nil] unless File.exist?(INBOX_FILE)
 
-  lines = with_locked_inbox(File::RDONLY, File::LOCK_SH, &:readlines)
-  lines.select { |l| l.end_with?("\n") }
+  with_locked_inbox(File::RDONLY, File::LOCK_SH) do |f|
+    st = f.stat
+    [f.readlines.select { |l| l.end_with?("\n") }, [st.dev, st.ino]]
+  end
 rescue Errno::ENOENT
-  []
+  [[], nil]
+end
+
+def read_inbox_lines
+  read_inbox_snapshot.first
 end
 
 def read_inbox_lines_or_die
@@ -751,49 +782,70 @@ def cmd_recv(args)
     end
   end
 
-  with_state_lock do
-    lines = read_inbox_lines_or_die
-    start = show_all ? 0 : cursor_get
-    new_lines = lines[start..] || []
-
-    if new_lines.empty?
-      puts "(no new messages)" unless as_json
-      return false
-    end
-
-    shown = 0
-    new_lines.each_with_index do |line, i|
-      envelope = parse_object(line)
-      if envelope.nil?
-        warn "telex: skipping unreadable inbox line #{start + i + 1}"
-        next
-      end
-      shown += 1
-      type = envelope["type"] || "message"
-
-      if save_dir && type == "patch"
-        begin
-          path = save_patch(save_dir, patch_basename(envelope), envelope["body"].to_s)
-          puts one_line("saved patch from @#{envelope["from"]} -> #{path} (git apply #{path})") unless as_json
-        rescue SystemCallError => e
-          warn "telex: could not save patch [#{one_line(envelope["id"])}]: #{one_line(e.message)}"
-        end
-      end
-
-      if as_json
-        puts envelope.to_json
-      else
-        tag = type == "message" ? "" : " [#{one_line(type)}]"
-        puts "── from @#{one_line(envelope["from"])}#{tag} at #{one_line(envelope["at"])} ──"
-        envelope["body"].to_s.scrub("?").each_line { |l| puts "  #{printable(l.chomp)}" }
-        puts
-      end
-    end
-
-    cursor_set(lines.length) unless show_all
-    puts "(no new messages)" if shown.zero? && !as_json
-    shown.positive?
+  # recv --all never moves the cursor, so it takes no state.lock: piping it into
+  # a pager that stops reading must not stall other recvs, compact or the hook.
+  # A plain recv holds state.lock until its output is written and the cursor
+  # saved: a message is only marked read after it was printed.
+  if show_all
+    recv_print(true, as_json, save_dir)
+  else
+    with_state_lock { recv_print(false, as_json, save_dir) }
   end
+end
+
+def recv_print(show_all, as_json, save_dir)
+  lines = read_inbox_lines_or_die
+  start = 0
+  unless show_all
+    cursor = cursor_get
+    # A cursor beyond the complete lines (inbox shortened behind recv's back, or
+    # a stale hand-edited state file) is taken to mean "everything that is
+    # there has been read" and is repaired to the line count. Taking it
+    # literally would skip every message that arrives until the inbox regrows
+    # past it; taking it as 0 would replay the whole inbox. Messages that
+    # arrive afterwards are therefore never lost.
+    start = cursor.clamp(0, lines.length)
+    cursor_set(start) if start != cursor
+  end
+  new_lines = lines[start..] || []
+
+  if new_lines.empty?
+    puts "(no new messages)" unless as_json
+    return false
+  end
+
+  shown = 0
+  new_lines.each_with_index do |line, i|
+    envelope = parse_object(line)
+    if envelope.nil?
+      warn "telex: skipping unreadable inbox line #{start + i + 1}"
+      next
+    end
+    shown += 1
+    type = envelope["type"] || "message"
+
+    if save_dir && type == "patch"
+      begin
+        path = save_patch(save_dir, patch_basename(envelope), envelope["body"].to_s)
+        puts one_line("saved patch from @#{envelope["from"]} -> #{path} (git apply #{path})") unless as_json
+      rescue SystemCallError => e
+        warn "telex: could not save patch [#{one_line(envelope["id"])}]: #{one_line(e.message)}"
+      end
+    end
+
+    if as_json
+      puts envelope.to_json
+    else
+      tag = type == "message" ? "" : " [#{one_line(type)}]"
+      puts "── from @#{one_line(envelope["from"])}#{tag} at #{one_line(envelope["at"])} ──"
+      envelope["body"].to_s.scrub("?").each_line { |l| puts "  #{printable(l.chomp)}" }
+      puts
+    end
+  end
+
+  cursor_set(lines.length) unless show_all
+  puts "(no new messages)" if shown.zero? && !as_json
+  shown.positive?
 end
 
 # --- compact ------------------------------------------------------------------
@@ -815,29 +867,38 @@ def cmd_compact(args)
   load_config
 
   removed = kept = 0
-  with_state_lock do
-    with_locked_inbox(File::RDWR | File::CREAT, File::LOCK_EX) do |f|
-      lines = f.binmode.read.to_s.lines
-      torn = lines.pop if lines.last && !lines.last.end_with?("\n")
-      read_count = [cursor_get, lines.size].min
-      kept = [keep, read_count].min
-      removed = read_count - kept
-      if removed.positive?
-        tmp = "#{INBOX_FILE}.#{Process.pid}.tmp"
+  begin
+    with_state_lock do
+      with_locked_inbox(File::RDWR | File::CREAT, File::LOCK_EX) do |f|
+        lines = f.binmode.read.to_s.lines
+        torn = lines.pop if lines.last && !lines.last.end_with?("\n")
+        read_count = [cursor_get, lines.size].min
+        kept = [keep, read_count].min
+        removed = read_count - kept
+        tmp = nil
         begin
-          File.open(tmp, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |t|
-            t.write(lines[removed..].join)
-            t.write(torn) if torn
-            t.flush
-            t.fsync
+          if removed.positive?
+            tmp = "#{INBOX_FILE}.#{Process.pid}.tmp"
+            File.open(tmp, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |t|
+              t.write(lines[removed..].join)
+              t.write(torn) if torn
+              t.flush
+              t.fsync
+            end
           end
-          File.rename(tmp, INBOX_FILE)
+          # The cursor is written first, then the inbox is replaced: a failure or
+          # kill in between leaves a cursor that is too small, which only shows
+          # already-read messages again. The other order could leave a cursor
+          # past the end of the new inbox, hiding unread messages.
+          cursor_set(kept)
+          File.rename(tmp, INBOX_FILE) if tmp
         ensure
-          File.delete(tmp) if File.exist?(tmp)
+          File.delete(tmp) if tmp && File.exist?(tmp)
         end
       end
-      cursor_set(kept)
     end
+  rescue SystemCallError => e
+    die "compact failed: #{e.message}"
   end
   puts "telex compact: removed #{removed}, kept #{kept}"
 end
@@ -870,34 +931,81 @@ def cmd_chat(args)
   chat_session
 end
 
+# Follows the inbox for `chat` without touching the recv cursor. It remembers
+# the file's identity, how many complete lines it has passed, and the id of the
+# last readable line it passed (shown, or deliberately skipped at start-up).
+# `compact` replaces the file, so when the identity changed or the file got
+# shorter it finds that id in the new file and resumes just after it; if the id
+# is gone (compacted away) it resumes from the recv cursor, since read lines
+# are before it: that may show a message again, but never loses one.
+class InboxTail
+  def initialize
+    lines, @key = read_inbox_snapshot
+    @count = lines.size
+    @id = last_id(lines)
+  end
+
+  # Lines not yet passed. Raises SystemCallError if the inbox cannot be read
+  # right now; nothing is consumed in that case.
+  def poll
+    lines, key = read_inbox_snapshot
+    changed = key != @key || lines.size < @count
+    start = changed ? resume_index(lines) : @count
+    fresh = lines[start..] || []
+    @id = last_id(fresh) || (changed ? last_id(lines[0, start]) : @id)
+    @key = key
+    @count = lines.size
+    fresh
+  end
+
+  private
+
+  def resume_index(lines)
+    return 0 unless @id
+
+    found = lines.index { |l| parse_object(l)&.fetch("id", nil) == @id }
+    return found + 1 if found
+
+    cursor_read.clamp(0, lines.size)
+  end
+
+  def last_id(lines)
+    lines.reverse_each do |l|
+      id = parse_object(l)&.fetch("id", nil)
+      return id if id
+    end
+    nil
+  end
+end
+
 def chat_session
   cfg = load_config
   peer = cfg["peer"]
   stop = false
-  last_size = read_inbox_lines_or_die.size
+  tail =
+    begin
+      InboxTail.new
+    rescue SystemCallError => e
+      die "cannot read inbox #{INBOX_FILE}: #{e.message}"
+    end
   puts "telex chat: talking to #{peer} as '#{cfg["name"]}'. /quit to exit."
   tailer = Thread.new do
     until stop
       sleep 1
-      lines = begin
-        read_inbox_lines
+      fresh = begin
+        tail.poll
       rescue SystemCallError
         next # unreadable right now: skip this poll
       end
-      if lines.size < last_size # the inbox was compacted: resync, neither replay nor go silent
-        last_size = lines.size
-        next
-      end
-      next unless lines.size > last_size
+      next if fresh.empty?
 
-      lines[last_size..].each do |line|
+      fresh.each do |line|
         envelope = parse_object(line)
         next unless envelope
 
         text = printable(envelope["body"].to_s.chomp).gsub("\n", " ")
         print "\r\e[K#{one_line(envelope["from"])}: #{text}\n"
       end
-      last_size = lines.size
       print "you> "
       $stdout.flush
     end
