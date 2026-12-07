@@ -78,6 +78,17 @@ def ensure_config_dir
   FileUtils.mkdir_p(CONFIG_DIR, mode: 0o700)
 end
 
+# Creates PATH (0600) if it is missing and requires it to be a regular file. The
+# open cannot block (NONBLOCK: a FIFO has no reader, so it fails) and never
+# follows a symlink; anything else is a one-line error, not a hang or a backtrace.
+def create_regular_file(path)
+  File.open(path, File::WRONLY | File::CREAT | File::APPEND | File::NONBLOCK | File::NOFOLLOW, 0o600) do |f|
+    raise SystemCallError.new("not a regular file", Errno::EINVAL::Errno) unless f.stat.file?
+  end
+rescue SystemCallError => e
+  die "cannot use #{path}: #{e.message}"
+end
+
 def save_config(cfg)
   ensure_config_dir
   File.write(CONFIG_FILE, JSON.pretty_generate(cfg), perm: 0o600)
@@ -87,7 +98,8 @@ end
 # TELEX_TMP_SUFFIX is a test seam like TELEX_SSH: when set it replaces the pid in
 # the name so a test can predict it; nothing else sets it.
 def tmp_path_for(dest)
-  suffix = ENV["TELEX_TMP_SUFFIX"].to_s.empty? ? Process.pid.to_s : ENV["TELEX_TMP_SUFFIX"]
+  suffix = ENV["TELEX_TMP_SUFFIX"].to_s
+  suffix = Process.pid.to_s unless suffix.match?(/\A[A-Za-z0-9_-]+\z/) # never a path
   "#{dest}.#{suffix}.tmp"
 end
 
@@ -231,12 +243,14 @@ def help_requested?(args, spec)
 end
 
 # For commands that take nothing: -h / --help print the usage, anything else dies.
+# A bare "--" ends the help scan, as it does in parse_args.
 def no_arguments!(cmd, args)
-  if args.include?("-h") || args.include?("--help")
+  if args.take_while { |a| a != "--" }.any? { |a| a == "-h" || a == "--help" }
     puts USAGE
     exit 0
   end
-  die "#{cmd} takes no arguments (got: #{args.join(" ")})" unless args.empty?
+  shown = args.first == "--" && args.length > 1 ? args[1..] : args
+  die "#{cmd} takes no arguments (got: #{shown.join(" ")})" unless args.empty?
 end
 
 # --- init ---------------------------------------------------------------
@@ -263,7 +277,7 @@ def cmd_init(args)
     die "invalid option: #{problem.sub(/\A\w+/) { |k| "--#{k.tr("_", "-")}" }}"
   end
   save_config(cfg)
-  [INBOX_FILE, OUTBOX_FILE, STATE_FILE].each { |f| File.open(f, "a", 0o600) {} }
+  [INBOX_FILE, OUTBOX_FILE, STATE_FILE].each { |f| create_regular_file(f) }
   File.chmod(0o700, CONFIG_DIR)
   [CONFIG_FILE, INBOX_FILE, OUTBOX_FILE, STATE_FILE, OUTBOX_LOCK, STATE_LOCK, FLUSH_LOCK].each { |f| File.chmod(0o600, f) if File.exist?(f) }
 
@@ -558,40 +572,31 @@ def flush_outbox(cfg, quiet: false)
   [delivered_ids.size, blocked]
 end
 
-# Called with flush.lock held. Repeats the pass while it delivered something and
-# readable entries are still waiting (a message queued by another process while
-# this one was working): stops when the outbox is empty, a pass is blocked, or a
-# pass did not strictly reduce the number of pending entries. That last test is
-# what makes the loop finite whatever the file holds: the count is a natural
-# number that must fall on every pass that continues. Returns [delivered, blocked].
+# Called with flush.lock held. Repeats the pass while the last one delivered
+# something and readable entries remain (a message queued by another process
+# while this one was working); stops when none is left or a delivery failed.
+# Every entry that is delivered has an id (outbox_entry) and is removed, so each
+# continuing pass shrinks the outbox: the loop is finite. Returns
+# [delivered, blocked].
 def drain_outbox(cfg, quiet: false)
   total = 0
-  pending = outbox_pending
   loop do
     n, blocked = flush_outbox(cfg, quiet: quiet)
     total += n
-    return [total, blocked] if blocked || n.zero?
-
-    left = outbox_pending
-    return [total, false] if left.zero? || left >= pending
-
-    pending = left
+    return [total, blocked] if blocked || n.zero? || outbox_pending.zero?
   end
 end
 
-# Called with flush.lock NOT held, after a pass that was not blocked. A process
-# that found the lock busy has queued its message and left, relying on the
-# holder to look again: so look again, and while readable entries are waiting
-# try the lock without blocking and drain. Stops when the outbox is empty, a
-# drain is blocked, someone else holds the lock (they will look), or a drain
-# did not strictly reduce the pending count (so the loop is finite: the count
-# must fall on every iteration that continues). Returns how many messages it
-# delivered.
+# Called with flush.lock NOT held. A process that found the lock busy has queued
+# its message and left, relying on whoever holds the lock to look again, so every
+# process that held the lock looks again here: while readable entries remain and
+# the last drain was not blocked, try the lock without blocking and drain. If
+# the lock is busy it stops: that holder is now responsible by the same rule.
+# Returns [delivered, blocked].
 def drain_after_unlock(cfg, quiet: false)
   total = 0
-  pending = outbox_pending
-  while pending.positive?
-    blocked = false
+  blocked = false
+  while !blocked && outbox_pending.positive?
     got = with_flush_lock do |locked|
       next false unless locked
 
@@ -599,14 +604,50 @@ def drain_after_unlock(cfg, quiet: false)
       total += n
       true
     end
-    break if !got || blocked
-
-    left = outbox_pending
-    break if left >= pending
-
-    pending = left
+    break unless got
   end
-  total
+  [total, blocked]
+end
+
+# Readable entries before the one with this id, or nil if it is not in the outbox.
+def outbox_ahead_of(id)
+  ahead = 0
+  with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }.each do |l|
+    e = outbox_entry(l) or next
+    return ahead if e["id"] == id
+
+    ahead += 1
+  end
+  nil
+end
+
+# Gets one envelope to the configured peer in order with everything already
+# queued. Under flush.lock: if readable entries are waiting, the envelope is
+# queued first and the outbox drained (so it goes out after them); otherwise it
+# is delivered directly and queued if that fails. If the lock is busy it is
+# queued and the holder (or the post-unlock loop here) delivers it. The outcome
+# is read from the outbox at the end: :delivered if the id is gone, otherwise
+# :failed (its own delivery failed), [:behind, N] (a delivery ahead of it failed)
+# or :busy (another process is flushing and will deliver it).
+def send_in_order(envelope, cfg)
+  blocked = false
+  with_flush_lock do |locked|
+    if !locked
+      queue_outbox(envelope)
+    elsif outbox_pending.positive?
+      queue_outbox(envelope)
+      _, blocked = drain_outbox(cfg, quiet: true)
+    else
+      blocked = deliver(envelope, cfg) != :delivered
+      queue_outbox(envelope) if blocked
+    end
+  end
+  _, blocked = drain_after_unlock(cfg, quiet: true) unless blocked
+  ahead = outbox_ahead_of(envelope["id"])
+  return :delivered if ahead.nil?
+  return :busy unless blocked
+
+  ahead.positive? ? [:behind, ahead] : :failed
 end
 
 # --- send -----------------------------------------------------------------
@@ -677,46 +718,12 @@ def cmd_send(args)
   size = envelope.to_json.bytesize
   die "message too large: envelope is #{size} bytes, limit is #{MAX_ENVELOPE_BYTES} bytes" if size > MAX_ENVELOPE_BYTES
 
-  # Try any already-queued messages first so delivery stays in order. The
-  # flush lock is held across that flush and this message's own delivery. If a
-  # message is still queued after the flush (the head is blocked), delivering
-  # this one would overtake it, so it is queued behind it instead. If another
-  # process holds the lock, the message is queued first and the lock tried once
-  # more: the holder may already have looked at the outbox for the last time.
-  # A failed delivery is queued inside the lock so nothing slips in ahead.
+  # `send_in_order` keeps delivery in order: see there.
   peer_cfg = cfg.merge("peer" => peer)
-  behind = 0
-  result =
-    if override
-      deliver(envelope, peer_cfg)
-    else
-      with_flush_lock do |locked|
-        if !locked
-          queue_outbox(envelope)
-          :busy
-        else
-          drain_outbox(peer_cfg, quiet: true)
-          behind = outbox_pending
-          if behind.positive?
-            queue_outbox(envelope)
-            :behind
-          else
-            r = deliver(envelope, peer_cfg)
-            queue_outbox(envelope) unless r == :delivered
-            r
-          end
-        end
-      end
-    end
-
-  if result == :busy
-    drain_after_unlock(peer_cfg, quiet: true)
-    result = :delivered unless outbox_has_id?(envelope["id"])
-  end
+  result = override ? deliver(envelope, peer_cfg) : send_in_order(envelope, peer_cfg)
 
   if result == :delivered
     puts "sent (#{type}) to #{peer} [#{envelope["id"]}] (#{body.bytesize} bytes)"
-    drain_after_unlock(peer_cfg, quiet: true) unless override
   elsif override
     die "delivery to #{peer} failed — not queued (--to overrides the configured peer, " \
         "and the outbox only holds messages for #{cfg["peer"]})"
@@ -724,16 +731,12 @@ def cmd_send(args)
     why =
       case result
       when :busy then "deferred (#{FLUSH_BUSY})"
-      when :behind then "deferred (queued behind #{behind} undelivered message(s))"
+      when Array then "deferred (queued behind #{result[1]} undelivered message(s))"
       else "failed right now"
       end
     warn "telex: delivery to #{peer} #{why} — queued [#{envelope["id"]}]. " \
          "It'll go out via `telex flush` or the next `telex watch` poll — nothing is lost."
   end
-end
-
-def outbox_has_id?(id)
-  with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }.any? { |l| outbox_entry(l)&.fetch("id") == id }
 end
 
 # --- flush / outbox ---------------------------------------------------------
@@ -748,9 +751,13 @@ def cmd_flush(args)
 
     delivered, blocked = drain_outbox(cfg)
   end
-  delivered += drain_after_unlock(cfg) unless blocked
+  delivered += drain_after_unlock(cfg).first unless blocked
   pending = outbox_pending
-  puts "telex flush: delivered #{delivered}, #{pending} still pending" if delivered.zero? || pending.positive?
+  unreadable = with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }.count { |l| outbox_entry(l).nil? }
+  if delivered.zero? || pending.positive? || unreadable.positive?
+    puts "telex flush: delivered #{delivered}, #{pending} still pending" \
+         "#{unreadable.positive? ? ", #{unreadable} unreadable line(s) kept" : ""}"
+  end
 end
 
 def cmd_outbox(args)
@@ -933,6 +940,8 @@ def recv_print(show_all, as_json, save_dir)
     # A cursor beyond the complete lines is not trusted (see effective_cursor):
     # recv starts from 0, and the cursor is written after what it shows.
     start = effective_cursor(cursor, lines.length)
+    # repaired before any empty return, or what arrives later would be hidden
+    cursor_set(start) if start != cursor
   end
   new_lines = lines[start..] || []
 
@@ -1033,7 +1042,7 @@ def cmd_watch(args)
   with_flush_lock do |locked|
     delivered, blocked = drain_outbox(cfg, quiet: true) if locked
   end
-  delivered += drain_after_unlock(cfg, quiet: true) unless blocked
+  delivered += drain_after_unlock(cfg, quiet: true).first unless blocked
   found = cmd_recv([])
   bits = []
   bits << "flushed #{delivered} queued" if delivered.positive?
@@ -1088,6 +1097,8 @@ class InboxTail
     return found + 1 if found
 
     effective_cursor(cursor_read, lines.size)
+  rescue SystemCallError
+    0 # cursor unusable right now: resync from 0 (may re-show, never loses)
   end
 
   def last_id(lines)
@@ -1154,32 +1165,11 @@ def chat_session
       puts "  (message too large: #{size} bytes, limit is #{MAX_ENVELOPE_BYTES} bytes — skipped)"
       next
     end
-    behind = 0
-    result = with_flush_lock do |locked|
-      if !locked
-        queue_outbox(envelope)
-        :busy
-      else
-        drain_outbox(cfg, quiet: true)
-        behind = outbox_pending
-        if behind.positive?
-          queue_outbox(envelope)
-          :behind
-        else
-          r = deliver(envelope, cfg)
-          queue_outbox(envelope) unless r == :delivered
-          r
-        end
-      end
-    end
-    if result == :busy
-      drain_after_unlock(cfg, quiet: true)
-      result = :delivered unless outbox_has_id?(envelope["id"])
-    end
+    result = send_in_order(envelope, cfg)
     case result
-    when :delivered then drain_after_unlock(cfg, quiet: true)
+    when :delivered then nil
     when :busy then puts "  (#{FLUSH_BUSY} — queued, will retry)"
-    when :behind then puts "  (queued behind #{behind} undelivered message(s), will retry)"
+    when Array then puts "  (queued behind #{result[1]} undelivered message(s), will retry)"
     else puts "  (#{peer} delivery failed — queued, will retry)"
     end
   end
@@ -1209,10 +1199,10 @@ USAGE = <<~TXT
         Delivers by running `ssh <peer> telex ingest` with the message on
         stdin. If the peer is unreachable right now, the message is queued
         to a local outbox instead of being dropped; it retries automatically
-        on the next `send`, `flush`, or `watch`. A send flushes the outbox
-        first; if a message is still queued after that, the new one is queued
-        behind it (it never overtakes it), and if another telex process is
-        flushing it is queued for that process to deliver. Text that starts
+        on the next `send`, `flush`, or `watch`. If anything is
+        already queued, the new message is queued after it and the outbox is
+        flushed in order (it never overtakes anything); if another telex
+        process is flushing it is queued for that process to deliver. Text that starts
         with a dash needs `--` before it: telex send -- -x. -h/--help is
         help only as the first argument. A message whose JSON
         envelope exceeds 8 MiB (8388608 bytes, the peer's limit) is refused
@@ -1229,7 +1219,8 @@ USAGE = <<~TXT
         Retries everything in the outbox, in order, stopping at the first
         failure (keeps delivery order intact), including messages queued
         while it runs. If another telex process is already flushing, says so
-        and exits 0.
+        and exits 0. Its summary notes unreadable outbox lines, which are
+        kept and never sent.
 
     telex outbox
         Lists messages still waiting to be delivered.

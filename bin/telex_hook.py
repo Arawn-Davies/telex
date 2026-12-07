@@ -6,6 +6,7 @@ context gets added. Run standalone: `python3 telex_hook.py`.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,24 @@ def find_telex():
         return found
     fallback = os.path.expanduser("~/telex/bin/telex")
     return fallback if os.access(fallback, os.X_OK) else None
+
+
+def report_failure(stderr):
+    """recv failed: say so, or messages would silently stop reaching the agent."""
+    first = next((l.strip() for l in (stderr or "").splitlines() if l.strip()), "")
+    if not first:
+        return
+    first = re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", first)[:200]
+    context = (
+        "telex could not check the inbox, so new messages from your collaborator "
+        f"may be waiting unseen: {first}\n\nTell the user about this."
+    )
+    print(json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": context,
+        }
+    }))
 
 
 def main():
@@ -40,6 +59,9 @@ def main():
         [telex, "recv", "--json"],
         capture_output=True, text=True, timeout=5, env=env, check=False,
     )
+    if result.returncode != 0:
+        report_failure(result.stderr)
+        return
     out = result.stdout.strip()
     if not out:
         return

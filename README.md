@@ -177,12 +177,12 @@ Text given as an argument (`telex send "<text>"`) is visible to other local
 users in the process list (`ps`) for as long as the process runs; use
 `telex send -` (stdin) for anything sensitive.
 
-`send` first flushes anything queued in the outbox, in order. If a message is
-still queued afterwards (the head could not be delivered), the new message is
-queued behind it, not delivered, and `send` warns `queued behind N
-undelivered message(s)`: a new message never overtakes an older one. If
-another telex process is already flushing, the message is queued and that
-process delivers it (`send` warns that delivery was deferred). If the peer is
+If anything is already queued, `send` queues the new message after it and
+then flushes the outbox in order, so a new message never overtakes an older
+one. If a delivery ahead of it fails, the new message stays queued and `send`
+warns `queued behind N undelivered message(s)`. If another telex process is
+already flushing, the message is queued and that process delivers it (`send`
+warns that delivery was deferred, unless that process has already got it out). If the peer is
 unreachable it is queued, not dropped, and goes out on the next `send`,
 `flush`, `watch` or `chat` message. These queued and deferred warnings
 normally need no action. If the same `ingest failed (exit N)` warning keeps

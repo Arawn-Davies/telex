@@ -102,11 +102,15 @@ cp_seed() {
 run_bounded() {
   local secs="$1" out="$2" pid i=0
   shift 2
+  # job control gives the background job its own process group, so the whole
+  # tree (ruby, fake ssh, sleeps) can be killed together on a timeout
+  set -m
   "$@" >"$out" 2>&1 </dev/null &
   pid=$!
+  set +m
   while kill -0 "$pid" 2>/dev/null && [ "$i" -lt $((secs * 10)) ]; do sleep 0.1; i=$((i + 1)); done
   if kill -0 "$pid" 2>/dev/null; then
-    pkill -KILL -P "$pid" 2>/dev/null
+    kill -KILL -- "-$pid" 2>/dev/null
     kill -KILL "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
     return 124
@@ -1868,6 +1872,8 @@ for gi in 0 1 2 3 4; do
     printf '%s\n%s\n' "{\"from\":\"a\",\"at\":\"t\",\"type\":\"message\",\"body\":\"NO-ID-ENTRY\"${g1_forms[$gi]}}" \
       '{"id":"ok1","from":"a","at":"t","type":"message","body":"NORMAL-OK"}' >"$T/$n/outbox.jsonl"
     export FAKE_PEER_HOME="$T/${n}P"
+    export FAKE_SSH_ATTEMPT_LOG="$T/$n.att"
+    : >"$T/$n.att"
     d="id ${g1_names[$gi]}, $gc"
     if [ "$gc" = send ]; then run_bounded 15 "$T/$n.out" g1_send "$n"; else run_bounded 15 "$T/$n.out" tx "$n" "$gc"; fi
     g1_rc=$?
@@ -1877,14 +1883,23 @@ for gi in 0 1 2 3 4; do
     ok "[$d] the normal queued message was delivered once" test "$(body_count "${n}P" inbox NORMAL-OK)" = "1"
     ok "[$d] the entry is warned about as unreadable" grep -qx 'telex: skipping unreadable outbox line 1' "$T/$n.out"
     ok "[$d] outbox lists it as unreadable" grep -qx '(unreadable line 1)' <(tx "$n" outbox 2>&1)
-    fails "[$d] it is not counted as pending" grep -q 'still pending' "$T/$n.out"
+    case "$gc" in
+      flush)
+        ok "[$d] flush reports 0 pending and 1 unreadable line kept" grep -qx 'telex flush: delivered 1, 0 still pending, 1 unreadable line(s) kept' "$T/$n.out" ;;
+      watch)
+        ok "[$d] watch exits 0 and reports the flush of the normal entry" grep -q 'flushed 1 queued' "$T/$n.out" ;;
+      send)
+        ok "[$d] send prints sent" grep -q '^sent (message)' "$T/$n.out" ;;
+    esac
+    ok "[$d] the fake ssh was never asked to deliver the id-less entry" test "$(grep -c '^start $' "$T/$n.att")" = "0"
+    ok "[$d] the fake ssh delivered the normal entry once" test "$(grep -c '^start ok1$' "$T/$n.att")" = "1"
     if [ "$gc" = send ]; then
       ok "[$d] the sent message was delivered once" test "$(body_count "${n}P" inbox G1-SEND)" = "1"
       fails "[$d] send did not queue behind it" grep -q 'queued behind' "$T/$n.out"
     fi
   done
 done
-unset FAKE_PEER_HOME
+unset FAKE_PEER_HOME FAKE_SSH_ATTEMPT_LOG
 
 # ---- G2: a cursor beyond the inbox shows the first message that arrives
 cp_seed g2A 5 5
@@ -1973,14 +1988,172 @@ ok "recv succeeds with a symlink planted at the state temp name" test "$g7_rc" =
 ok "recv left the victim alone" test "$(cat "$T/g7.victim")" = "VICTIM"
 }
 
+part_p25() {
+# ---- H1: nothing is left stranded in the outbox when the last process exits
+h1_send() { printf '%s' "$2" | tx "$1" send -; }
+for hr in 1 2 3 4 5 6 7 8 9 10; do
+  n="h1s$hr"
+  fresh_machine "$n" >/dev/null
+  fresh_machine "${n}P" >/dev/null
+  tx "$n" init --peer user@host --name a >/dev/null 2>&1
+  tx "${n}P" init --peer x@y --name p >/dev/null 2>&1
+  export FAKE_PEER_HOME="$T/${n}P"
+  FAKE_SSH_MODE=down h1_send "$n" OLD-A >/dev/null 2>&1
+  FAKE_SSH_MODE=slow FAKE_SSH_DELAY=1.5 run_bounded 40 "$T/$n.s1" h1_send "$n" S1-MSG &
+  h1_pid=$!
+  sleep 0.5
+  FAKE_SSH_MODE=deliver run_bounded 40 "$T/$n.s2" h1_send "$n" S2-MSG
+  h1_rc2=$?
+  wait "$h1_pid"
+  h1_rc1=$?
+  ok "[strand $hr] both senders exit 0" test "$h1_rc1" = "0" -a "$h1_rc2" = "0"
+  ok "[strand $hr] the outbox is empty" test "$(outbox_lines "$n")" = "0"
+  ok "[strand $hr] the peer has all three, in queue order, once each" test "$(peer_bodies "${n}P")" = "OLD-A,S1-MSG,S2-MSG"
+  ok "[strand $hr] the first sender says sent" grep -q '^sent (message)' "$T/$n.s1"
+  ok "[strand $hr] the second sender says sent or that another process delivers it" grep -qE '^sent \(message\)|deferred \(another telex process is flushing' "$T/$n.s2"
+done
+unset FAKE_PEER_HOME
+}
+
+part_p26() {
+h1_send() { printf '%s' "$2" | tx "$1" send -; }
+h1_burst() { # NAME OLD(1|0)
+  local n="$1" w
+  fresh_machine "$n" >/dev/null
+  fresh_machine "${n}P" >/dev/null
+  tx "$n" init --peer user@host --name a >/dev/null 2>&1
+  tx "${n}P" init --peer x@y --name p >/dev/null 2>&1
+  export FAKE_PEER_HOME="$T/${n}P"
+  [ "$2" = 1 ] && FAKE_SSH_MODE=down h1_send "$n" OLD >/dev/null 2>&1
+  for w in 1 2 3 4 5; do
+    (sleep "0.$((RANDOM % 6))"; FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.4 run_bounded 60 "$T/$n.b$w" h1_send "$n" "b$w") &
+  done
+  wait
+  unset FAKE_PEER_HOME
+}
+for hr in 1 2 3 4 5 6 7 8 9 10; do
+  h1_burst "h1b$hr" 1
+  ok "[burst $hr] all six reached the peer exactly once" test "$(peer_bodies "h1b${hr}P" | tr ',' '\n' | LC_ALL=C sort | tr '\n' ',')" = "OLD,b1,b2,b3,b4,b5,"
+  ok "[burst $hr] the outbox is empty" test "$(outbox_lines "h1b$hr")" = "0"
+done
+}
+
+part_p27() {
+h1_send() { printf '%s' "$2" | tx "$1" send -; }
+for hr in 1 2 3 4 5 6 7 8 9 10; do
+  n="h1z$hr"
+  fresh_machine "$n" >/dev/null
+  fresh_machine "${n}P" >/dev/null
+  tx "$n" init --peer user@host --name a >/dev/null 2>&1
+  tx "${n}P" init --peer x@y --name p >/dev/null 2>&1
+  export FAKE_PEER_HOME="$T/${n}P"
+  for w in 1 2 3 4 5; do
+    (sleep "0.$((RANDOM % 6))"; FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.4 run_bounded 60 "$T/$n.b$w" h1_send "$n" "b$w") &
+  done
+  wait
+  unset FAKE_PEER_HOME
+  ok "[burst0 $hr] all five reached the peer exactly once" test "$(peer_bodies "${n}P" | tr ',' '\n' | sort | tr '\n' ',')" = "b1,b2,b3,b4,b5,"
+  ok "[burst0 $hr] the outbox is empty" test "$(outbox_lines "$n")" = "0"
+done
+}
+
+part_p28() {
+one_line_err() { [ "$(grep -c '' "$1")" = "1" ] && grep -q "^telex: cannot use $2" "$1"; }
+
+# ---- H2: an oversized cursor is repaired even when there is nothing to show
+for h2k in truncate moved; do
+  n="h2$h2k"
+  cp_seed "$n" 3 3
+  if [ "$h2k" = truncate ]; then : >"$T/$n/inbox.jsonl"; else mv "$T/$n/inbox.jsonl" "$T/$n/inbox.gone"; fi
+  ok "[$h2k] recv with nothing in the inbox says no new messages" grep -q 'no new messages' <<<"$(tx "$n" recv 2>&1)"
+  for i in 1 2 3; do printf '{"id":"h2n%s","from":"x","body":"H2-%s"}' "$i" "$i" | tx "$n" ingest >/dev/null 2>&1; done
+  h2_out="$(tx "$n" recv 2>&1)"
+  ok "[$h2k] the three later arrivals are all shown" test "$(grep -c 'H2-' <<<"$h2_out")" = "3"
+done
+
+# ---- H3: init refuses a FIFO, directory or symlink at state, inbox or outbox
+for h3p in state inbox.jsonl outbox.jsonl; do
+  for h3k in fifo dir symlink; do
+    n="h3${h3k}${h3p%.jsonl}"
+    fresh_machine "$n" >/dev/null
+    case "$h3k" in
+      fifo) mkfifo "$T/$n/$h3p" ;;
+      dir) mkdir "$T/$n/$h3p" ;;
+      symlink) printf x >"$T/$n.target"; ln -s "$T/$n.target" "$T/$n/$h3p" ;;
+    esac
+    run_bounded 10 "$T/$n.out" tx "$n" init --peer user@host --name a
+    h3_rc=$?
+    ok "init with a $h3k at $h3p exits 1 without hanging" test "$h3_rc" = "1"
+    ok "init with a $h3k at $h3p is one 'cannot use' line" one_line_err "$T/$n.out" "$T/$n/$h3p"
+  done
+done
+mkdir "$T/h3real"
+ln -s "$T/h3real" "$T/h3link"
+ok "init works through a symlinked TELEX_HOME" tx h3link init --peer user@host --name a
+ok "and wrote its files in the real directory" test -f "$T/h3real/state" -a -f "$T/h3real/config.json"
+
+# ---- H4: flush says how many unreadable lines it kept
+fresh_machine h4A >/dev/null
+tx h4A init --peer user@host --name a >/dev/null 2>&1
+printf '%s\n' 'not json' >"$T/h4A/outbox.jsonl"
+ok "flush with only an unreadable line reports it" test "$(tx h4A flush 2>/dev/null)" = "telex flush: delivered 0, 0 still pending, 1 unreadable line(s) kept"
+
+# ---- H6: TELEX_TMP_SUFFIX is ignored unless it is plain
+cp_seed h6A 2 0
+mkdir "$T/h6A/state.x"
+printf KEEP >"$T/esc.tmp"
+h6_rc=$(TELEX_TMP_SUFFIX='x/../../esc' tx h6A recv >/dev/null 2>&1; echo $?)
+ok "recv with a path-like suffix succeeds" test "$h6_rc" = "0"
+ok "a path-like suffix does not reach outside the config dir" test "$(cat "$T/esc.tmp" 2>/dev/null)" = "KEEP"
+
+# ---- H7: the hook says so when recv fails
+h7_hook() { echo '{}' | TELEX_HOME="$T/$1" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py"; }
+cp_seed h7A 2 0
+rm -f "$T/h7A/state"
+mkdir "$T/h7A/state"
+h7_out="$(h7_hook h7A)"
+h7_rc=$?
+ok "the hook exits 0 when recv fails" test "$h7_rc" = "0"
+ok "the hook output is JSON naming the failure" python3 -c 'import json,sys; d=json.loads(sys.argv[1]); c=d["hookSpecificOutput"]["additionalContext"]; sys.exit(0 if "cannot use" in c and len(c) < 700 else 1)' "$h7_out"
+fresh_machine h7B >/dev/null
+ok "the hook is silent when telex is not initialised" test -z "$(h7_hook h7B)"
+cp_seed h7C 1 0
+ok "the hook still shows normal messages" grep -q 'body c1' <<<"$(h7_hook h7C)"
+
+# ---- H8: the chat tailer resumes from the cursor when its last-seen id is gone
+h8_swap() { # HOME STATEKIND: new inbox with ids a1 a2 n1, state replaced by "2" or a directory
+  ruby -Eutf-8 -rjson -e 'h = ARGV[0]; inbox = File.join(h, "inbox.jsonl"); tmp = inbox + ".swap"
+    File.write(tmp, %w[a1 a2 n1].map { |i| JSON.generate("id" => i, "from" => "x", "body" => "BODY-#{i}") + "\n" }.join); File.rename(tmp, inbox)
+    st = File.join(h, "state"); File.delete(st); ARGV[1] == "dir" ? Dir.mkdir(st) : File.write(st, "2")' "$1" "$2"
+}
+for h8k in cursor dir; do
+  n="h8$h8k"
+  cp_seed "$n" 5 5
+  { wait_for "$T/$n.out" 'telex chat: talking to'
+    h8_swap "$T/$n" "$h8k"
+    wait_for "$T/$n.out" 'x: BODY-n1' 60
+    echo /quit; } | tx "$n" chat >"$T/$n.out" 2>&1
+done
+ok "chat resumes at the cursor when its id was compacted away" test "$(grep -cF 'x: BODY-n1' "$T/h8cursor.out")" = "1"
+fails "and does not replay what is before the cursor" grep -qF 'BODY-a' "$T/h8cursor.out"
+ok "chat with an unreadable cursor resyncs from 0 instead of stalling" test "$(grep -cF 'x: BODY-n1' "$T/h8dir.out")" = "1"
+ok "and shows everything in the new file" test "$(grep -cF 'x: BODY-a' "$T/h8dir.out")" = "2"
+
+# ---- H10: a bare -- ends the help scan of the no-argument commands
+tx h2truncate flush -- --help >"$T/h10.out" 2>"$T/h10.err"
+h10_rc=$?
+ok "flush -- --help exits 1" test "$h10_rc" = "1"
+ok "flush -- --help says it takes no arguments" grep -qx 'telex: flush takes no arguments (got: --help)' "$T/h10.err"
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28"
 # parts that take longest start first
-SLOW_FIRST="p22 p21 p02 p17 p18 p19 p15 p13 p10"
+SLOW_FIRST="p25 p26 p27 p22 p21 p02 p17 p18 p19 p15 p13 p10"
 
 if [ -n "$PART" ]; then
   "part_$PART"
