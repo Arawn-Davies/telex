@@ -22,7 +22,7 @@ require "securerandom"
 $stdout.sync = true
 $stderr.sync = true
 
-CONFIG_DIR = ENV["TELEX_HOME"] || File.join(Dir.home, ".telex")
+CONFIG_DIR = (ENV["TELEX_HOME"].to_s.empty? ? nil : ENV["TELEX_HOME"]) || File.join(Dir.home, ".telex")
 CONFIG_FILE = File.join(CONFIG_DIR, "config.json")
 INBOX_FILE = File.join(CONFIG_DIR, "inbox.jsonl")
 OUTBOX_FILE = File.join(CONFIG_DIR, "outbox.jsonl")

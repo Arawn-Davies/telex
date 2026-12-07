@@ -491,6 +491,12 @@ for bt in "" "   "; do
 done
 ok "blank --to queues nothing" test "$(outbox_lines blA)" = "0"
 
+# empty TELEX_HOME is treated as unset
+mkdir -p "$T/emptyhome/h" "$T/emptyhome/cwd"
+(cd "$T/emptyhome/cwd" && HOME="$T/emptyhome/h" TELEX_HOME= "$ROOT/bin/telex" init --peer user@host --name eh >/dev/null 2>&1)
+ok "empty TELEX_HOME falls back to ~/.telex" test -f "$T/emptyhome/h/.telex/config.json"
+fails "empty TELEX_HOME does not write into the cwd" test -e "$T/emptyhome/cwd/config.json"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"
