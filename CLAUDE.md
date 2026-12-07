@@ -3,7 +3,7 @@
 If you (an AI coding agent) have been pointed at this repo and asked to
 "set up telex" or "install this," work through the steps below in order.
 Each has a verification check; don't move to the next step until the
-current one passes. `README.md` is the full human-readable documentation;
+current one passes. `README.md` and `docs/` are the full human-readable documentation;
 this file is the condensed, do-it-now version.
 
 Rules that apply to every step:
@@ -36,7 +36,7 @@ themselves. Never suggest `StrictHostKeyChecking=no` or `accept-new`.
 
 Check: `ruby -v` shows 3.1 or newer from a real interactive shell. If it
 doesn't, tell the owner and let them choose how to install one (rbenv is
-the usual way; see `README.md`). rbenv only takes effect in a new
+the usual way; see `docs/setup.md`). rbenv only takes effect in a new
 interactive shell, so when testing in this session prepend
 `~/.rbenv/shims` to `PATH` rather than relying on shell rc files.
 

@@ -13,7 +13,7 @@ messages between them.
 
 The tool is `telex`, a standalone Ruby CLI in its own repo:
 **https://github.com/Arawn-Davies/telex**, cloned to `~/telex` by
-convention with `~/telex/bin` on `PATH`. See that repo's README for install
+convention with `~/telex/bin` on `PATH`. See that repo's `docs/setup.md` for install
 and key setup. This skill is the usage layer on top of it: don't
 reimplement delivery with ad hoc ssh/`curl`/`nc` calls, and don't guess at
 flags; run `telex help` for the authoritative reference if anything here
@@ -55,7 +55,7 @@ Run `telex help` for the full flag reference.
 **Prerequisite check before first use:** confirm `telex` is on `PATH`
 (`command -v telex`) and that `~/.telex/config.json` exists (telex tells
 you to run `init` if not). If either is missing, point the user at
-`~/telex/README.md` rather than trying to reinvent setup. Creating keys and
+`~/telex/docs/setup.md` rather than trying to reinvent setup. Creating keys and
 editing `authorized_keys` on either machine is the owner's decision, not
 yours.
 
@@ -164,8 +164,8 @@ doesn't replace an active `/loop`.
   `send`, `flush` or `watch`; "another telex process is flushing the outbox"
   means that process will deliver it. Neither needs anything from you.
   If the same `ingest failed (exit N)` warning keeps repeating, the message at the head of the outbox is being rejected and
-  everything behind it is stuck: tell the user and point them at the README
-  troubleshooting entry for `ingest failed`; do not edit the outbox yourself.
+  everything behind it is stuck: tell the user and point them at the `docs/troubleshooting.md`
+  entry for `ingest failed`; do not edit the outbox yourself.
 - A `send` stopped by Ctrl-C or a signal prints `telex: interrupted — ` and
   one of three endings: `message queued [id]` (the message is in the outbox,
   to be sent by a later `send`, `flush` or `watch`); `your message was

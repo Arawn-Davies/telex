@@ -1,0 +1,117 @@
+# Using telex
+
+**Send a message:**
+
+```
+telex send "Fixed the contrast ratio on the login form, evidence at app/styles.css:88 - please verify"
+```
+
+Pipe longer content, or use the patch shorthands (the receiver can save a
+patch straight to an applyable file):
+
+```
+git diff | telex send -
+telex send --diff
+telex send --patch fix.patch
+telex send --type prompt "Please verify the cited lines"
+```
+
+Types are `message` (default), `patch` and `prompt`. An unknown type is
+stored as `message` on arrival. `chat` is the type `telex chat` sets; `--type
+chat` is accepted and delivers a message labelled `chat`, nothing more. `--to TARGET` overrides the configured peer
+for one send; the outbox only holds messages for the configured peer, so a send
+to a different target does not flush the outbox and, if delivery fails, is not
+queued (it exits 1). A `--to` that names the configured peer is a plain send. A message whose JSON envelope is over 8 MiB (8388608 bytes,
+the limit the peer enforces) is refused by `send` and is neither sent nor
+queued; in `chat` such a line is skipped with a notice.
+A body that is not valid UTF-8 (telex carries text only) is refused the same
+way; `chat` skips such a line with a notice.
+
+Text given as an argument (`telex send "<text>"`) is visible to other local
+users in the process list (`ps`) for as long as the process runs; use
+`telex send -` (stdin) for anything sensitive.
+
+If anything is already queued, `send` queues the new message after it and
+then flushes the outbox in order, so a new message never overtakes an older
+one. If a delivery ahead of it fails, the new message stays queued and `send`
+warns `deferred (queued behind N undelivered message(s))`; if its own delivery
+was tried and failed as well, the warning says `failed right now; queued behind
+N undelivered message(s)`. If another telex process is
+already flushing, the message is queued and that process delivers it (`send`
+warns that delivery was deferred, unless that process has already got it out). If the peer is
+unreachable it is queued, not dropped, and goes out on the next `send`,
+`flush`, `watch` or `chat` message. If `send` or `chat` is stopped by Ctrl-C or
+SIGTERM while it delivers, the ssh it started is stopped, telex says what became
+of the message and then dies by the signal, so an enclosing shell loop stops
+too. The line is `telex: interrupted — ` followed by one of three endings:
+`message queued [id]` (the message is in the outbox, once, and goes out later);
+`your message was delivered [id]` (ssh had already accepted it, or it was queued
+and another process has delivered it since, so it is not queued again); or
+`message not sent` (only for `--to <another target>`, which is never queued,
+when the message had not gone out). A `--to` naming the configured peer
+behaves like a plain `send`. The `remote command not found` error ends with
+the same three endings. These queued and deferred warnings
+normally need no action. If the same `ingest failed (exit N)` warning keeps
+repeating, though, the message at the head of the outbox is being rejected by
+the peer and every later `send` queues behind it: see [Troubleshooting](troubleshooting.md).
+
+`-h` / `--help` is help only as the first argument of `send`. Text that
+starts with a dash needs `--` before it: `telex send -- -h is a flag`.
+
+```
+telex flush      # retry the outbox now, in order
+telex outbox     # list what is still queued
+```
+
+`flush` prints `telex flush: delivered N, M still pending` when something is
+still waiting, and appends `, K unreadable line(s) kept` if the outbox holds
+lines it cannot read; those are never sent and never block anything.
+
+**Check your inbox.** This reads the local file only, with no network call,
+so it is cheap to run often:
+
+```
+telex recv                          # only messages since you last checked
+telex recv --all                    # replay everything
+telex recv --json                   # one JSON object per message
+telex recv --save-patches DIR       # also write patch messages to DIR/<id>.patch
+                                    # (other characters in the id become _; ids over 64
+                                    # chars are cut and get a hash suffix; if two ids map
+                                    # to one name, later ones get -2, -3, ...; symlinks
+                                    # are never followed)
+```
+
+`recv --all` never moves the cursor and takes no lock, so it is safe to page
+(`telex recv --all | less`). A plain `recv` holds a lock until its output has
+been written and the cursor saved, so other `recv`, `watch` and `compact`
+calls wait for it.
+
+**Trim the inbox.** Nothing removes messages from the inbox except
+`telex compact [--keep N]`, which is manual: nothing runs it for you. It removes messages you have already read
+(those before the `recv` cursor) except the newest N of them (default 1000),
+keeps every unread message, resets the cursor to match, and prints
+`telex compact: removed X, kept Y` (Y counts the read messages kept). The
+kept messages preserve de-dupe for late retries: an id older than the kept
+window loses de-dupe protection, so a late retry of it would be accepted
+again.
+
+In the human-readable output of `recv`, `chat` and `outbox`, control characters
+(except newline and tab) are shown as `?`. `--json` output and saved patch
+files are not altered.
+
+**Automatic pickup while working.** `telex watch` is one poll pass: it
+flushes the outbox (skipped when another telex process is already flushing),
+then runs `recv`, and exits 0 whether or not there was anything to send or read (it exits
+non-zero only if telex is not initialised, the config is invalid, the inbox
+cannot be read, a telex lock or state file cannot be used, or the remote
+command is not found). Drive it with
+Claude Code's `/loop` skill:
+
+```
+/loop 1m /telex watch
+```
+
+**Talk directly.** `telex chat` is a plain human-to-human REPL (`/quit` to
+leave). Its messages go over the same ssh delivery, and it tails the inbox
+without touching the cursor that `recv` and `watch` use.
+

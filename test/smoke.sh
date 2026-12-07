@@ -23,6 +23,11 @@ FAKE_SSH_TMPDIR="$T/.fake_tmp"
 mkdir -p "$FAKE_SSH_TMPDIR"
 export FAKE_SSH_TMPDIR
 
+# The user documentation is README.md plus docs/*.md; the wording checks below
+# read all of it as one file.
+DOCS_MD="$T/.docs-all.md"
+cat "$ROOT/README.md" "$ROOT"/docs/*.md >"$DOCS_MD"
+
 # Resolve the real ruby once and put its directory first on PATH: each of the
 # several hundred ruby invocations below would otherwise go through the rbenv
 # shim, which costs about 0.2 s a call. A ruby that is not rbenv-managed is
@@ -558,7 +563,7 @@ ARGV[1..].each do |f|
   spans.each { |s| s.scan(/\btelex[ \t]+([a-z][\w-]*)/).flatten.each { |w| bad << "#{File.basename(f)}: #{w}" unless valid.include?(w) } }
 end
 puts bad.uniq
-' "$(tx a help 2>&1)" "$ROOT/README.md" "$ROOT/claude-integration/SKILL.md" 2>&1)"
+' "$(tx a help 2>&1)" "$DOCS_MD" "$ROOT/claude-integration/SKILL.md" 2>&1)"
 ok "every telex command named in README and SKILL.md exists in help" test -z "$docs_cmds"
 [ -n "$docs_cmds" ] && echo "$docs_cmds" | sed 's/^/     unknown: /'
 }
@@ -1511,7 +1516,7 @@ ok "no ingested id is missing from the inbox or the shown output" test "$cp_miss
 ok "no id was shown twice" test "$(ruby -Eutf-8 -rjson -e 'ids = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }; puts ids.size - ids.uniq.size' "$T/cpN.shown")" = "0"
 
 # compact is documented as manual, with the de-dupe caveat, in USAGE, README and SKILL.md
-for df in "$ROOT/README.md" "$ROOT/claude-integration/SKILL.md"; do
+for df in "$DOCS_MD" "$ROOT/claude-integration/SKILL.md"; do
   ok "$(basename "$df") lists telex compact" grep -q 'telex compact' "$df"
   ok "$(basename "$df") says compact is manual" grep -qi 'manual' <<<"$(grep -i -A6 'telex compact' "$df")"
   ok "$(basename "$df") says old ids lose de-dupe protection" grep -qi 'de-dupe' <<<"$(grep -i -A8 'telex compact' "$df")"
@@ -1528,8 +1533,8 @@ fails "SKILL.md has no --type X \"...\" quoted-argument example" grep -nE "telex
 ok "SKILL.md shows telex send - with a heredoc" grep -qE "telex send( --type [a-z]+)? - <<'?[A-Z]+'?" "$ROOT/claude-integration/SKILL.md"
 ok "SKILL.md explains the process list in a sentence" grep -qi 'process list' "$ROOT/claude-integration/SKILL.md"
 ok "SKILL.md tells the agent to send via stdin by default" grep -qi 'stdin' "$ROOT/claude-integration/SKILL.md"
-ok "README send section warns about the process list" grep -qi 'process list' "$ROOT/README.md"
-ok "README send section points to telex send -" grep -qi 'telex send -' <<<"$(grep -i -B2 -A2 'process list' "$ROOT/README.md")"
+ok "README send section warns about the process list" grep -qi 'process list' "$DOCS_MD"
+ok "README send section points to telex send -" grep -qi 'telex send -' <<<"$(grep -i -B2 -A2 'process list' "$DOCS_MD")"
 ok "usage warns that argument text is in the process list" grep -q 'process list' <<<"$(tx a help 2>&1)"
 ok "usage points to telex send - for sensitive text" grep -q 'telex send -' <<<"$(tx a help 2>&1 | grep -A2 'process list')"
 fresh_machine pvA >/dev/null
@@ -1917,13 +1922,13 @@ ok "init still works without them" tx ipA init --peer user@host --name ipa
 ok "init rejects arguments after -- as well" test "$(tx ipA init --peer user@host -- extra 2>&1)" = "telex: init takes no arguments (got: extra)"
 
 # ---- F11: the docs say what the code now does
-fails "README no longer calls the inbox append-only or only-growing" grep -qiE 'append-only|only ever grows' "$ROOT/README.md"
-ok "README files table lists state.lock and flush.lock" test "$(grep -c '^| `~/.telex/\(state\|flush\).lock`' "$ROOT/README.md")" = "2"
-ok "README files table mentions the short-lived .tmp files" grep -q '^| `~/.telex/\*.tmp`' "$ROOT/README.md"
-ok "README says a new message queues behind undelivered ones" grep -q 'queued behind N' "$ROOT/README.md"
-ok "README and usage tell users to put -- before dash-led text" test "$(grep -c 'telex send -- ' "$ROOT/README.md")" -ge 1 -a "$(tx ipA help 2>&1 | grep -c 'telex send -- ')" -ge 1
+fails "README no longer calls the inbox append-only or only-growing" grep -qiE 'append-only|only ever grows' "$DOCS_MD"
+ok "README files table lists state.lock and flush.lock" test "$(grep -c '^| `~/.telex/\(state\|flush\).lock`' "$DOCS_MD")" = "2"
+ok "README files table mentions the short-lived .tmp files" grep -q '^| `~/.telex/\*.tmp`' "$DOCS_MD"
+ok "README says a new message queues behind undelivered ones" grep -q 'queued behind N' "$DOCS_MD"
+ok "README and usage tell users to put -- before dash-led text" test "$(grep -c 'telex send -- ' "$DOCS_MD")" -ge 1 -a "$(tx ipA help 2>&1 | grep -c 'telex send -- ')" -ge 1
 ok "SKILL.md explains the queued-behind and flushing warnings" grep -q 'queued behind N' "$ROOT/claude-integration/SKILL.md"
-ok "README says recv --all is safe to page" grep -q 'safe to page' "$ROOT/README.md"
+ok "README says recv --all is safe to page" grep -q 'safe to page' "$DOCS_MD"
 }
 
 part_p24() {
@@ -1977,11 +1982,11 @@ printf '%s' '{"id":"g2n","from":"x","body":"G2-NEW"}' | tx g2A ingest >/dev/null
 ok "an inbox truncated below the cursor still shows the next message" grep -q 'G2-NEW' <<<"$(tx g2A recv 2>&1)"
 
 # ---- G3 / G4: docs
-ok "README says repeating ingest-failed warnings need action" grep -q 'keeps repeating' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "README says repeating ingest-failed warnings need action" grep -q 'keeps repeating' <(tr -s ' \n' ' ' <"$DOCS_MD")
 ok "SKILL.md says repeating ingest-failed warnings need the user told" grep -q 'keeps repeating' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
 fails "SKILL.md no longer says an outbox warning always goes out by itself" grep -q 'will go out by itself' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
 ok "usage names the lock or state file cause for watch" grep -q 'lock or state file' <(tx g2A help 2>&1)
-ok "README names the lock or state file cause for watch" grep -q 'lock or state file' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "README names the lock or state file cause for watch" grep -q 'lock or state file' <(tr -s ' \n' ' ' <"$DOCS_MD")
 
 # ---- G5: a FIFO, directory or symlink at the state path is a one-line error, never a hang
 g5_one() { [ "$(grep -c '' "$1")" = "1" ] && grep -q "^telex: cannot use $2" "$1"; }
@@ -2403,12 +2408,12 @@ fi
 
 # ---- J7: the docs say what the code does
 fails "hook docstring no longer says any failure just means no context" grep -q 'any failure just means' "$ROOT/bin/telex_hook.py"
-ok "README says the hook reports a recv failure" grep -q 'If `recv` itself fails' <(tr -s ' \n' ' ' <"$ROOT/README.md")
-ok "README flush description mentions the unreadable-lines suffix" grep -q 'unreadable line(s) kept' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "README says the hook reports a recv failure" grep -q 'If `recv` itself fails' <(tr -s ' \n' ' ' <"$DOCS_MD")
+ok "README flush description mentions the unreadable-lines suffix" grep -q 'unreadable line(s) kept' <(tr -s ' \n' ' ' <"$DOCS_MD")
 ok "SKILL.md says a queued-behind warning means a delivery here failed" grep -q 'a delivery in this process failed' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
-ok "README says send and chat queue their message on exit 127" grep -q 'message queued' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "README says send and chat queue their message on exit 127" grep -q 'message queued' <(tr -s ' \n' ' ' <"$DOCS_MD")
 ok "SKILL.md says send queues its message on exit 127" grep -q 'message queued' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
-fails "README no longer says send does not queue on exit 127" grep -q '`send` does not queue' "$ROOT/README.md"
+fails "README no longer says send does not queue on exit 127" grep -q '`send` does not queue' "$DOCS_MD"
 }
 
 part_p30() {
@@ -2741,14 +2746,14 @@ ok "[hook] not initialised stays silent" test -z "$(echo '{}' | TELEX_HOME="$T/k
 
 # ---- K8: the docs
 ok "CLAUDE.md tells a queued result from a remote-command-not-found abort" grep -q 'also ends with `message queued' <(tr -s ' \n' ' ' <"$ROOT/CLAUDE.md")
-ok "README says a message already delivered by this process is not queued again" grep -q 'your message was delivered' <(tr -s ' \n' ' ' <"$ROOT/README.md")
-ok "README says a failed own attempt is reported as a failure" grep -q 'failed right now' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "README says a message already delivered by this process is not queued again" grep -q 'your message was delivered' <(tr -s ' \n' ' ' <"$DOCS_MD")
+ok "README says a failed own attempt is reported as a failure" grep -q 'failed right now' <(tr -s ' \n' ' ' <"$DOCS_MD")
 ok "SKILL.md says a failed own attempt is reported as a failure" grep -q 'failed right now' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
-ok "README names the three endings of an interrupted send" grep -qE 'message queued \[id\]. .*your message was delivered \[id\]. .*message not sent' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "README names the three endings of an interrupted send" grep -qE 'message queued \[id\]. .*your message was delivered \[id\]. .*message not sent' <(tr -s ' \n' ' ' <"$DOCS_MD")
 ok "SKILL.md names the three endings of an interrupted send" grep -qE 'message queued \[id\]. .*your message was delivered \[id\]. .*message not sent' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
-fails "README does not say --to is never queued without naming another target" grep -qE -- '`--to` (it is not|is never)|with `--to` it is' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+fails "README does not say --to is never queued without naming another target" grep -qE -- '`--to` (it is not|is never)|with `--to` it is' <(tr -s ' \n' ' ' <"$DOCS_MD")
 fails "SKILL.md does not say --to is never queued without naming another target" grep -qE -- '`--to` (it is not|is never)|with `--to` it is' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
-ok "README says a signal queues the message and telex dies by the signal" grep -q 'interrupted' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "README says a signal queues the message and telex dies by the signal" grep -q 'interrupted' <(tr -s ' \n' ' ' <"$DOCS_MD")
 ok "SKILL.md says a signal queues the message" grep -q 'interrupted' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
 }
 
