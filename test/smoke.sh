@@ -1372,6 +1372,21 @@ help_compact="$(tx a help 2>&1 | sed -n '/^  telex compact/,/^  telex watch/p')"
 ok "usage says compact is manual" grep -qi 'manual' <<<"$help_compact"
 ok "usage says old ids lose de-dupe protection" grep -q 'no longer de-duped' <<<"$help_compact"
 
+# ---- P5: message text in argv is documented; the skill sends via stdin
+fails "SKILL.md has no telex send \"...\" example" grep -nE "telex send [\"']" "$ROOT/claude-integration/SKILL.md"
+fails "SKILL.md has no --type X \"...\" quoted-argument example" grep -nE "telex send --type [a-z]+ [\"']" "$ROOT/claude-integration/SKILL.md"
+ok "SKILL.md shows telex send - with a heredoc" grep -qE "telex send( --type [a-z]+)? - <<'?[A-Z]+'?" "$ROOT/claude-integration/SKILL.md"
+ok "SKILL.md explains the process list in a sentence" grep -qi 'process list' "$ROOT/claude-integration/SKILL.md"
+ok "SKILL.md tells the agent to send via stdin by default" grep -qi 'stdin' "$ROOT/claude-integration/SKILL.md"
+ok "README send section warns about the process list" grep -qi 'process list' "$ROOT/README.md"
+ok "README send section points to telex send -" grep -qi 'telex send -' <<<"$(grep -i -B2 -A2 'process list' "$ROOT/README.md")"
+ok "usage warns that argument text is in the process list" grep -q 'process list' <<<"$(tx a help 2>&1)"
+ok "usage points to telex send - for sensitive text" grep -q 'telex send -' <<<"$(tx a help 2>&1 | grep -A2 'process list')"
+fresh_machine pvA >/dev/null
+tx pvA init --peer user@host --name pva >/dev/null 2>&1
+ok "the positional form still works" env FAKE_SSH_MODE=down TELEX_HOME="$T/pvA" TELEX_SSH="$ROOT/test/fake_ssh" "$ROOT/bin/telex" send "still-positional"
+ok "the positional form queued its text" test "$(body_count pvA outbox still-positional)" = "1"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"

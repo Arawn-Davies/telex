@@ -894,6 +894,8 @@ USAGE = <<~TXT
         is what sets it.
         --to TARGET overrides the configured peer for one send; such a send
         does not flush the outbox, and if it fails it is not queued (exit 1).
+        Text given as an argument is visible to other local users in the
+        process list; use `telex send -` (stdin) for anything sensitive.
 
     telex flush
         Retries everything in the outbox, in order, stopping at the first

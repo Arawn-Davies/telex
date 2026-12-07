@@ -173,6 +173,10 @@ queued; in `chat` such a line is skipped with a notice.
 A body that is not valid UTF-8 (telex carries text only) is refused the same
 way; `chat` skips such a line with a notice.
 
+Text given as an argument (`telex send "<text>"`) is visible to other local
+users in the process list (`ps`) for as long as the process runs; use
+`telex send -` (stdin) for anything sensitive.
+
 `send` first tries to flush anything queued in the outbox, then delivers
 the new message. If the peer is unreachable it is queued, not dropped, and
 goes out on the next `send`, `flush`, `watch` or `chat` message.

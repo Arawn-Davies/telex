@@ -37,7 +37,7 @@ or `watch`. Queued messages are delivered in order, stopping at the first
 failure.
 
 ```
-telex send ("<text>" | -) [--type message|patch|prompt]
+telex send ("<text>" | -) [--type message|patch|prompt]   # prefer "-" (stdin), see below
 telex send --patch <file>          # shorthand for --type patch
 telex send --diff                  # shorthand: body = `git diff` here
 telex recv [--all] [--json] [--save-patches DIR]
@@ -77,10 +77,16 @@ Always cite real evidence in the body: a `file:line`, a command's actual
 output, a commit SHA, never a vague "should be fine now." An unverifiable
 claim is worse than no claim, because it looks like proof.
 
+Send the text on stdin, `telex send -` with a heredoc or a pipe, rather
+than as an argument: text given as an argument is visible to other local
+users in the process list for as long as the process runs, and stdin is not.
+
 A typical two-message handoff:
 ```
 telex send --diff
-telex send --type prompt "See attached diff - please verify the contrast-ratio fix at app/styles.css:88 before I merge"
+telex send --type prompt - <<'EOF'
+See attached diff - please verify the contrast-ratio fix at app/styles.css:88 before I merge
+EOF
 ```
 
 ## Checking for messages, and what to do with a prompt or patch
