@@ -365,10 +365,14 @@ tx lkA init --peer user@host --name lka >/dev/null 2>&1
 tx lkB init --peer user@host --name lkb >/dev/null 2>&1
 FAKE_SSH_MODE=down tx lkA send "lockmark-m1" >/dev/null 2>&1
 ok "lock case: first message queued" test "$(outbox_lines lkA)" = "1"
-FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 FAKE_PEER_HOME="$T/lkB" tx lkA flush >/dev/null 2>&1 &
-sleep 1
+rm -f "$T/lk.gate"
+: >"$T/lk.att"
+FAKE_SSH_ATTEMPT_LOG="$T/lk.att" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/lk.gate" FAKE_PEER_HOME="$T/lkB" tx lkA flush >/dev/null 2>&1 &
+lk_bg=$!
+wait_for "$T/lk.att" start
 FAKE_SSH_MODE=down tx lkA send "lockmark-m2" >/dev/null 2>&1
-wait
+: >"$T/lk.gate"
+wait "$lk_bg"
 ok "concurrent flush delivered m1 exactly once" test "$(body_count lkB inbox lockmark-m1)" = "1"
 ok "concurrent send survives the flush and is drained by it: outbox empty" test "$(outbox_lines lkA)" = "0"
 ok "the concurrent send reached the peer exactly once" test "$(body_count lkB inbox lockmark-m2)" = "1"
@@ -1277,11 +1281,14 @@ tx flA init --peer user@host --name fla >/dev/null 2>&1
 tx flB init --peer user@host --name flb >/dev/null 2>&1
 export FAKE_PEER_HOME="$T/flB"
 FAL="$T/fl.attempts"
+# The holder's ssh waits for fl.gate, which each case opens only after the
+# other process has done its part: nothing depends on how fast a process starts.
 : >"$FAL"
 FAKE_SSH_MODE=down tx flA send "fl-m1" >/dev/null 2>&1
 FAKE_SSH_MODE=down tx flA send "fl-m2" >/dev/null 2>&1
 ok "flush.lock case: two messages queued" test "$(outbox_lines flA)" = "2"
-FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 tx flA flush >"$T/fl.bg" 2>&1 &
+rm -f "$T/fl.gate"
+FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/fl.gate" tx flA flush >"$T/fl.bg" 2>&1 &
 fl_bg=$!
 wait_for "$FAL" start
 fl2_out="$(FAKE_SSH_ATTEMPT_LOG="$FAL" tx flA flush 2>&1)"
@@ -1296,6 +1303,7 @@ ok "a send during a flush warns it was queued" grep -q 'queued' <<<"$fl3_err"
 ok "the queued warning gives the reason" grep -qF 'another telex process is flushing the outbox' <<<"$fl3_err"
 ok "the send did not deliver directly" test "$(body_count flB inbox fl-m3)" = "0"
 ok "the send queued its message" test "$(body_count flA outbox fl-m3)" = "1"
+: >"$T/fl.gate"
 wait "$fl_bg"
 ok "the background flush finished cleanly, draining the message queued meanwhile" test "$(grep -c '^flushed queued' "$T/fl.bg")" = "3"
 tx flA flush >/dev/null 2>&1
@@ -1307,7 +1315,8 @@ ok "flush.lock is 0600" mode_is 600 "$T/flA/flush.lock"
 # watch skips its flush when the lock is busy, and still checks the inbox
 FAKE_SSH_MODE=down tx flA send "fl-m4" >/dev/null 2>&1
 : >"$FAL"
-FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 tx flA flush >"$T/fl.bg" 2>&1 &
+rm -f "$T/fl.gate"
+FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/fl.gate" tx flA flush >"$T/fl.bg" 2>&1 &
 fl_bg=$!
 wait_for "$FAL" start
 printf '%s' '{"id":"flw1","from":"x","body":"fl-watch-inbound"}' | tx flA ingest >/dev/null 2>&1
@@ -1317,6 +1326,7 @@ ok "watch with a busy flush lock exits 0" test "$flw_rc" = "0"
 ok "watch with a busy flush lock still checks the inbox" grep -q 'fl-watch-inbound' <<<"$flw_out"
 fails "watch with a busy flush lock does not flush" grep -q 'flushed' <<<"$flw_out"
 ok "watch with a busy flush lock says new messages" grep -q 'new messages above' <<<"$flw_out"
+: >"$T/fl.gate"
 wait "$fl_bg"
 ok "no id in flight twice with watch" no_overlap "$FAL"
 ok "watch left m4 for the real flusher" test "$(body_count flB inbox fl-m4)" = "1"
@@ -1324,13 +1334,15 @@ ok "watch left m4 for the real flusher" test "$(body_count flB inbox fl-m4)" = "
 # chat queues instead of overtaking while the lock is busy
 FAKE_SSH_MODE=down tx flA send "fl-m5" >/dev/null 2>&1
 : >"$FAL"
-FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 tx flA flush >"$T/fl.bg" 2>&1 &
+rm -f "$T/fl.gate"
+FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/fl.gate" tx flA flush >"$T/fl.bg" 2>&1 &
 fl_bg=$!
 wait_for "$FAL" start
 flc_out="$(printf 'fl-chat-line\n' | FAKE_SSH_ATTEMPT_LOG="$FAL" tx flA chat 2>&1)"
 ok "chat during a flush queued the line" grep -qF 'another telex process is flushing the outbox' <<<"$flc_out"
 ok "chat during a flush did not deliver it directly" test "$(body_count flB inbox fl-chat-line)" = "0"
 ok "chat during a flush put it in the outbox" test "$(body_count flA outbox fl-chat-line)" = "1"
+: >"$T/fl.gate"
 wait "$fl_bg"
 tx flA flush >/dev/null 2>&1
 ok "chat line arrives after the earlier message" test "$(ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["body"] }.last(2).join(",")' "$T/flB/inbox.jsonl")" = "fl-m5,fl-chat-line"
@@ -1338,11 +1350,13 @@ ok "no id in flight twice with chat" no_overlap "$FAL"
 
 # the lock is held across the delivery of a send's own message
 : >"$FAL"
-FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 tx flA send "fl-slow-send" >"$T/fl.bg" 2>&1 &
+rm -f "$T/fl.gate"
+FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/fl.gate" tx flA send "fl-slow-send" >"$T/fl.bg" 2>&1 &
 fl_bg=$!
 wait_for "$FAL" start
 flx_out="$(tx flA flush 2>&1)"
 ok "a flush during a slow send's delivery backs off" test "$flx_out" = "telex flush: another telex process is flushing the outbox"
+: >"$T/fl.gate"
 wait "$fl_bg"
 ok "the slow send delivered" test "$(body_count flB inbox fl-slow-send)" = "1"
 
@@ -1621,26 +1635,35 @@ tx drD init --peer user@host --name drd >/dev/null 2>&1
 export FAKE_PEER_HOME="$T/drD"
 FAKE_SSH_MODE=down tx drC send "F-1" >/dev/null 2>&1
 : >"$DRL"
-FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.6 tx drC flush >/dev/null 2>&1 &
+rm -f "$T/dr.gate"
+# the holder's ssh waits for the gate, which opens only once the second send has
+# queued its message: no margin to lose on a slow machine
+FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/dr.gate" tx drC flush >/dev/null 2>&1 &
 dr_a=$!
 wait_for "$DRL" start 50
 FAKE_SSH_MODE=down tx drC send "F-2" >/dev/null 2>&1
+: >"$T/dr.gate"
 wait "$dr_a"
 ok "flush drains a message queued during it: outbox empty" test "$(outbox_lines drC)" = "0"
 ok "flush drains a message queued during it: delivered in order" test "$(peer_bodies drD)" = "F-1,F-2"
 # watch as the holder
 FAKE_SSH_MODE=down tx drC send "W-1" >/dev/null 2>&1
 : >"$DRL"
-FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.6 tx drC watch >/dev/null 2>&1 &
+rm -f "$T/dr.gate"
+# the holder's ssh waits for the gate, which opens only once the second send has
+# queued its message: no margin to lose on a slow machine
+FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/dr.gate" tx drC watch >/dev/null 2>&1 &
 dr_a=$!
 wait_for "$DRL" start 50
 FAKE_SSH_MODE=down tx drC send "W-2" >/dev/null 2>&1
+: >"$T/dr.gate"
 wait "$dr_a"
 ok "watch drains a message queued during it: outbox empty" test "$(outbox_lines drC)" = "0"
 ok "watch drains a message queued during it: delivered in order" test "$(peer_bodies drD)" = "F-1,F-2,W-1,W-2"
 # chat as the holder: its own line is delivered slowly, a message queued meanwhile is drained
 : >"$DRL"
-{ echo "C-1"; wait_for "$DRL" start 50; FAKE_SSH_MODE=down tx drC send "C-2" >/dev/null 2>&1; } | FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.6 tx drC chat >/dev/null 2>&1
+rm -f "$T/dr.gate"
+{ echo "C-1"; wait_for "$DRL" start 50; FAKE_SSH_MODE=down tx drC send "C-2" >/dev/null 2>&1; : >"$T/dr.gate"; } | FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/dr.gate" tx drC chat >/dev/null 2>&1
 ok "chat drains a message queued during its delivery: outbox empty" test "$(outbox_lines drC)" = "0"
 ok "chat drains a message queued during its delivery: delivered in order" test "$(peer_bodies drD)" = "F-1,F-2,W-1,W-2,C-1,C-2"
 
@@ -1649,13 +1672,15 @@ fresh_machine f3A >/dev/null
 tx f3A init --peer user@host --name f3a >/dev/null 2>&1
 F3L="$T/f3.att"
 : >"$F3L"
-FAKE_SSH_ATTEMPT_LOG="$F3L" FAKE_SSH_MODE=slowdown FAKE_SSH_DELAY=1.5 tx f3A send "f3-msg" >/dev/null 2>&1 &
+rm -f "$T/f3.gate"
+FAKE_SSH_ATTEMPT_LOG="$F3L" FAKE_SSH_MODE=slowdown FAKE_SSH_GATE="$T/f3.gate" tx f3A send "f3-msg" >/dev/null 2>&1 &
 f3_a=$!
 wait_for "$F3L" start 50
 rm -f "$T/f3.held"
 ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT, 0o600); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 3' "$T/f3A/outbox.lock" "$T/f3.held" &
 f3_h=$!
 wait_for "$T/f3.held" held
+: >"$T/f3.gate" # the delivery fails only now, with outbox.lock already held
 wait_for "$F3L" end 50
 sleep 0.3
 run_bounded 6 "$T/f3.flush" tx f3A flush
