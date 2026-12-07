@@ -335,6 +335,34 @@ ingest_in pt "$T/norm.json" >/dev/null 2>&1
 tx pt recv --save-patches "$T/pt/p/q/r" >/dev/null 2>&1
 ok "a normal uuid id still produces <id>.patch" test -f "$T/pt/p/q/r/0b5e7c1e-4d2a-4c3b-9a11-2f6d8e7a9c01.patch"
 
+# send refuses an envelope over the 8 MiB limit before touching ssh or the outbox
+fresh_machine ovA >/dev/null
+fresh_machine ovB >/dev/null
+tx ovA init --peer user@host --name ova >/dev/null 2>&1
+tx ovB init --peer user@host --name ovb >/dev/null 2>&1
+ruby -e 'File.write(ARGV[0], "a" * (8 * 1024 * 1024 + 1024))' "$T/big.patch"
+ruby -e 'File.write(ARGV[0], "b" * (1024 * 1024))' "$T/mid.patch"
+ov_send() { FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/ovB" FAKE_SSH_LOG="$T/ov.log" tx ovA send "$@"; }
+ov_out_before="$(outbox_lines ovA)"
+ov_in_before="$(inbox_lines ovB)"
+ov_err="$(ov_send --patch "$T/big.patch" 2>&1 >/dev/null)"
+ov_rc=$?
+ok "oversize send exits non-zero" test "$ov_rc" != "0"
+ok "oversize send error starts with telex:" grep -q '^telex: ' <<<"$ov_err"
+ok "oversize send error states the limit" grep -q '8388608' <<<"$ov_err"
+fails "oversize send error has no backtrace" grep -qE 'Error|\.rb:[0-9]' <<<"$ov_err"
+ok "oversize send leaves the outbox unchanged" test "$(outbox_lines ovA)" = "$ov_out_before"
+ok "oversize send leaves the peer inbox unchanged" test "$(inbox_lines ovB)" = "$ov_in_before"
+fails "oversize send makes no ssh call" test -e "$T/ov.log"
+ok "a 1 MiB patch still delivers" ov_send --patch "$T/mid.patch"
+ok "the 1 MiB patch reached the peer" test "$(inbox_lines ovB)" = "$((ov_in_before + 1))"
+ruby -e 'puts "c" * (9 * 1024 * 1024); puts "chat-ok"' >"$T/bigchat.txt"
+FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/ovB" FAKE_SSH_LOG="$T/ov2.log" tx ovA chat <"$T/bigchat.txt" >"$T/ovchat.out" 2>"$T/ovchat.err"
+ok "chat skips an oversize line with a notice" grep -q 'too large' "$T/ovchat.out"
+ok "chat still sends the next line" test "$(inbox_lines ovB)" = "$((ov_in_before + 2))"
+ok "chat oversize line is not queued" test "$(outbox_lines ovA)" = "$ov_out_before"
+ok "chat oversize line leaves stderr empty" test ! -s "$T/ovchat.err"
+
 # hook and settings snippet
 hk() { local name="$1"; shift; echo '{}' | TELEX_HOME="$T/$name" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py" "$@"; }
 hk_ctx() { python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"])'; }
