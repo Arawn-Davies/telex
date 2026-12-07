@@ -177,9 +177,17 @@ Text given as an argument (`telex send "<text>"`) is visible to other local
 users in the process list (`ps`) for as long as the process runs; use
 `telex send -` (stdin) for anything sensitive.
 
-`send` first tries to flush anything queued in the outbox, then delivers
-the new message. If the peer is unreachable it is queued, not dropped, and
-goes out on the next `send`, `flush`, `watch` or `chat` message.
+`send` first flushes anything queued in the outbox, in order. If a message is
+still queued afterwards (the head could not be delivered), the new message is
+queued behind it, not delivered, and `send` warns `queued behind N
+undelivered message(s)`: a new message never overtakes an older one. If
+another telex process is already flushing, the message is queued and that
+process delivers it (`send` warns that delivery was deferred). If the peer is
+unreachable it is queued, not dropped, and goes out on the next `send`,
+`flush`, `watch` or `chat` message. None of these warnings needs any action.
+
+`-h` / `--help` is help only as the first argument of `send`. Text that
+starts with a dash needs `--` before it: `telex send -- -h is a flag`.
 
 ```
 telex flush      # retry the outbox now, in order
@@ -200,8 +208,13 @@ telex recv --save-patches DIR       # also write patch messages to DIR/<id>.patc
                                     # are never followed)
 ```
 
-**Trim the inbox.** The inbox only ever grows. `telex compact [--keep N]` is
-manual: nothing runs it for you. It removes messages you have already read
+`recv --all` never moves the cursor and takes no lock, so it is safe to page
+(`telex recv --all | less`). A plain `recv` holds a lock until its output has
+been written and the cursor saved, so other `recv`, `watch` and `compact`
+calls wait for it.
+
+**Trim the inbox.** Nothing removes messages from the inbox except
+`telex compact [--keep N]`, which is manual: nothing runs it for you. It removes messages you have already read
 (those before the `recv` cursor) except the newest N of them (default 1000),
 keeps every unread message, resets the cursor to match, and prints
 `telex compact: removed X, kept Y` (Y counts the read messages kept). The
@@ -214,7 +227,8 @@ In the human-readable output of `recv`, `chat` and `outbox`, control characters
 files are not altered.
 
 **Automatic pickup while working.** `telex watch` is one poll pass: it
-flushes the outbox, then runs `recv`, and exits 0 whether or not there was anything to send or read (it exits
+flushes the outbox (skipped when another telex process is already flushing),
+then runs `recv`, and exits 0 whether or not there was anything to send or read (it exits
 non-zero only if telex is not initialised, the config is invalid, the inbox
 cannot be read, or the remote command is not found). Drive it with
 Claude Code's `/loop` skill:
@@ -252,7 +266,8 @@ The envelope travels on stdin only, never in the argument list. Outcomes:
 With `send --to <other target>` nothing is ever queued: a failed delivery exits 1.
 
 `flush` and `watch` deliver queued messages in order and stop at the first
-one that fails.
+one that fails. A message that fails therefore holds back everything behind it,
+and `send` and `chat` queue new messages behind it instead of delivering them.
 
 `ingest` reads one JSON envelope on stdin. The whole envelope is capped at
 8 MiB; it must be a UTF-8 JSON object with a non-blank string `body`. New
@@ -266,10 +281,13 @@ umask; `init` tightens an existing directory and files to match.
 | Path                          | What                                              |
 |-------------------------------|---------------------------------------------------|
 | `~/.telex/config.json`        | your name, peer ssh target, remote command, ssh options |
-| `~/.telex/inbox.jsonl`        | append-only log of every message you have received |
+| `~/.telex/inbox.jsonl`        | log of every message you have received; only `compact` removes lines |
 | `~/.telex/outbox.jsonl`       | messages queued because the peer was unreachable  |
 | `~/.telex/outbox.lock`        | lock file serialising outbox reads and writes; never holds data |
 | `~/.telex/state`              | cursor: how far `recv` has already read           |
+| `~/.telex/state.lock`         | lock file serialising `recv` and `compact`; never holds data |
+| `~/.telex/flush.lock`         | lock file held by the one process flushing the outbox; never holds data |
+| `~/.telex/*.tmp`              | short-lived files renamed into place (inbox, outbox, cursor); one left by a crash is safe to delete |
 
 ## Security model
 
@@ -325,7 +343,8 @@ The hook runs `python3 "$HOME/telex/bin/telex_hook.py"`, which runs
   `--to` named another target, in which case nothing is queued). `flush` and `watch`
   stop at the first message that fails, so a queued message the peer keeps
   rejecting stays at the head of the outbox and holds back everything behind
-  it until you remove that line from `~/.telex/outbox.jsonl` by hand. (`send`
+  it, including every later `send`, which is queued behind it, until you remove
+  that line from `~/.telex/outbox.jsonl` by hand. (`send`
   refuses an over-8 MiB message, or one that is not valid UTF-8, up front, so
   neither causes this.)
 - **Prompted for a password / `Permission denied`**: telex never prompts.

@@ -1110,7 +1110,12 @@ USAGE = <<~TXT
         Delivers by running `ssh <peer> telex ingest` with the message on
         stdin. If the peer is unreachable right now, the message is queued
         to a local outbox instead of being dropped; it retries automatically
-        on the next `send`, `flush`, or `watch`. A message whose JSON
+        on the next `send`, `flush`, or `watch`. A send flushes the outbox
+        first; if a message is still queued after that, the new one is queued
+        behind it (it never overtakes it), and if another telex process is
+        flushing it is queued for that process to deliver. Text that starts
+        with a dash needs `--` before it: telex send -- -x. -h/--help is
+        help only as the first argument. A message whose JSON
         envelope exceeds 8 MiB (8388608 bytes, the peer's limit) is refused
         up front and is neither sent nor queued; so is a body that is not
         valid UTF-8 (telex carries text only).
@@ -1123,7 +1128,9 @@ USAGE = <<~TXT
 
     telex flush
         Retries everything in the outbox, in order, stopping at the first
-        failure (keeps delivery order intact).
+        failure (keeps delivery order intact), including messages queued
+        while it runs. If another telex process is already flushing, says so
+        and exits 0.
 
     telex outbox
         Lists messages still waiting to be delivered.
@@ -1137,7 +1144,8 @@ USAGE = <<~TXT
         Polls the LOCAL inbox for messages since you last checked: no
         network call, safe to run often. --save-patches writes any
         patch-typed message straight to a .patch file (DIR is required; a name
-        clash with different content becomes <id>-2.patch, -3, ...).
+        clash with different content becomes <id>-2.patch, -3, ...). --all
+        never moves the cursor and takes no lock, so it is safe to page.
 
     telex compact [--keep N]
         Manual inbox housekeeping; nothing runs it for you. Removes messages
@@ -1148,8 +1156,8 @@ USAGE = <<~TXT
         no longer de-duped: a late retry of it would be accepted again.
 
     telex watch
-        One poll pass for the /loop skill: flushes the outbox, then checks
-        the inbox. Exits 0 whether or not there was anything to send or
+        One poll pass for the /loop skill: flushes the outbox (skipped when
+        another telex process is flushing), then checks the inbox. Exits 0 whether or not there was anything to send or
         read; exits non-zero only if telex is not initialised, the config is
         invalid, the inbox cannot be read, or the remote command is not found.
             /loop 1m /telex watch

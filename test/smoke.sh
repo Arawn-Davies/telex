@@ -1835,6 +1835,15 @@ fails "init with a positional argument writes no config" test -e "$T/ipA/config.
 ok "init lists every stray argument" test "$(tx ipA init --peer user@host a b 2>&1)" = "telex: init takes no arguments (got: a b)"
 ok "init still works without them" tx ipA init --peer user@host --name ipa
 ok "init rejects arguments after -- as well" test "$(tx ipA init --peer user@host -- extra 2>&1)" = "telex: init takes no arguments (got: extra)"
+
+# ---- F11: the docs say what the code now does
+fails "README no longer calls the inbox append-only or only-growing" grep -qiE 'append-only|only ever grows' "$ROOT/README.md"
+ok "README files table lists state.lock and flush.lock" test "$(grep -c '^| `~/.telex/\(state\|flush\).lock`' "$ROOT/README.md")" = "2"
+ok "README files table mentions the short-lived .tmp files" grep -q '^| `~/.telex/\*.tmp`' "$ROOT/README.md"
+ok "README says a new message queues behind undelivered ones" grep -q 'queued behind N' "$ROOT/README.md"
+ok "README and usage tell users to put -- before dash-led text" test "$(grep -c 'telex send -- ' "$ROOT/README.md")" -ge 1 -a "$(tx ipA help 2>&1 | grep -c 'telex send -- ')" -ge 1
+ok "SKILL.md explains the queued-behind and flushing warnings" grep -q 'queued behind N' "$ROOT/claude-integration/SKILL.md"
+ok "README says recv --all is safe to page" grep -q 'safe to page' "$ROOT/README.md"
 }
 
 # ---- runner ----------------------------------------------------------------

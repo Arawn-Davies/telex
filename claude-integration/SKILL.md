@@ -159,6 +159,10 @@ doesn't replace an active `/loop`.
 
 ## Hygiene
 
+- A `send` warning that it was "queued behind N undelivered message(s)" or
+  that "another telex process is flushing the outbox" only means the message
+  was queued to keep delivery in order and will go out by itself; nothing
+  needs doing.
 - `telex outbox` before assuming a message got through: an unreachable
   peer means it's queued, not lost, but it's still undelivered until
   flushed. `send` refuses a message over 8 MiB (8388608 bytes) outright, so split
