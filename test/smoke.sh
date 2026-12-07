@@ -56,6 +56,21 @@ json_get() {
   ruby -Eutf-8 -rjson -e 'h = JSON.parse(File.read(ARGV[0])); puts(h.key?(ARGV[1]) ? h[ARGV[1]] : "MISSING")' "$1" "$2"
 }
 
+inbox_lines() { if [ -f "$T/$1/inbox.jsonl" ]; then wc -l <"$T/$1/inbox.jsonl" | tr -d ' '; else echo 0; fi; }
+ingest_in() { tx "$1" ingest <"$2"; }
+outbox_lines() { if [ -f "$T/$1/outbox.jsonl" ]; then wc -l <"$T/$1/outbox.jsonl" | tr -d ' '; else echo 0; fi; }
+inbox_has() { ruby -Eutf-8 -rjson -e 'exit(File.readlines(ARGV[0]).any? { |l| JSON.parse(l)["body"] == ARGV[1] } ? 0 : 1)' "$T/$1/inbox.jsonl" "$2"; }
+body_count() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).count { |l| JSON.parse(l)["body"] == ARGV[1] }' "$T/$1/$2.jsonl" "$3" 2>/dev/null || echo 0; }
+mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+mode_is() { test "$(mode_of "$2")" = "$1"; }
+ESC=$'\e'
+# wait_for FILE TEXT [TENTHS]: bounded poll (default 10 s) until FILE contains TEXT
+wait_for() {
+  local i=0
+  while ! grep -qF -- "$2" "$1" 2>/dev/null && [ "$i" -lt "${3:-100}" ]; do sleep 0.1; i=$((i + 1)); done
+  grep -qF -- "$2" "$1" 2>/dev/null
+}
+
 # ---- sections --------------------------------------------------------------
 
 # help / rename
@@ -79,8 +94,6 @@ fails "rejected init writes no config" test -f "$T/b/config.json"
 
 # ingest
 fresh_machine b >/dev/null
-inbox_lines() { if [ -f "$T/$1/inbox.jsonl" ]; then wc -l <"$T/$1/inbox.jsonl" | tr -d ' '; else echo 0; fi; }
-ingest_in() { tx "$1" ingest <"$2"; }
 
 printf '%s' '{"id":"a1","from":"x","body":"hi"}' >"$T/env1.json"
 ok "ingest accepts a valid envelope" ingest_in b "$T/env1.json"
@@ -157,8 +170,6 @@ fresh_machine dB >/dev/null
 tx dA init --peer user@host --name alice >/dev/null 2>&1
 tx dB init --peer user@host --name bob >/dev/null 2>&1
 export FAKE_PEER_HOME="$T/dB"
-outbox_lines() { if [ -f "$T/$1/outbox.jsonl" ]; then wc -l <"$T/$1/outbox.jsonl" | tr -d ' '; else echo 0; fi; }
-inbox_has() { ruby -Eutf-8 -rjson -e 'exit(File.readlines(ARGV[0]).any? { |l| JSON.parse(l)["body"] == ARGV[1] } ? 0 : 1)' "$T/$1/inbox.jsonl" "$2"; }
 
 export FAKE_SSH_LOG="$T/ssh.log"
 : >"$FAKE_SSH_LOG"
@@ -230,7 +241,6 @@ FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 FAKE_PEER_HOME="$T/lkB" tx lkA flush >/dev/n
 sleep 1
 FAKE_SSH_MODE=down tx lkA send "lockmark-m2" >/dev/null 2>&1
 wait
-body_count() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).count { |l| JSON.parse(l)["body"] == ARGV[1] }' "$T/$1/$2.jsonl" "$3" 2>/dev/null || echo 0; }
 ok "concurrent flush delivered m1 exactly once" test "$(body_count lkB inbox lockmark-m1)" = "1"
 ok "concurrent send survives the flush: one outbox line" test "$(outbox_lines lkA)" = "1"
 ok "the surviving outbox line is m2" test "$(body_count lkA outbox lockmark-m2)" = "1"
@@ -500,8 +510,6 @@ ok "empty TELEX_HOME falls back to ~/.telex" test -f "$T/emptyhome/h/.telex/conf
 fails "empty TELEX_HOME does not write into the cwd" test -e "$T/emptyhome/cwd/config.json"
 
 # permissions: dir 0700, files 0600, whatever the umask
-mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
-mode_is() { test "$(mode_of "$2")" = "$1"; }
 fresh_machine pmPeer >/dev/null
 tx pmPeer init --peer user@host --name pmp >/dev/null 2>&1
 (umask 022; tx pmA/home init --peer user@host --name pma >/dev/null 2>&1)
@@ -536,7 +544,6 @@ printf '%s' '{"id":"pm3","type":"patch","from":"x","body":"diff --git a/x b/x\n+
 ok "saved patch files keep the default mode (0644 under umask 022)" mode_is 644 "$T/pmC/patches/pm3.patch"
 
 # control characters are neutralised in human-readable output only
-ESC=$'\e'
 fresh_machine ctA >/dev/null
 tx ctA init --peer user@host --name cta >/dev/null 2>&1
 ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct1", "from" => "evil\e[2Jman", "at" => "2026-01-01T00:00:00Z", "body" => "line1\e[2Jx\nline2\tTAB\u009bC\x7fEND\r"))' "$T/ct1.json"
@@ -564,12 +571,6 @@ ok "outbox preview shows the sanitised text" grep -qF 'q?[2Jr second' <<<"$ct_ob
 fresh_machine ctB >/dev/null
 tx ctB init --peer user@host --name ctb >/dev/null 2>&1
 ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct3", "from" => "bo\e[2Jb", "body" => "one\ntwo\e[2J"))' "$T/ct3.json"
-# wait_for FILE TEXT [TENTHS]: bounded poll (default 10 s) until FILE contains TEXT
-wait_for() {
-  local i=0
-  while ! grep -qF -- "$2" "$1" 2>/dev/null && [ "$i" -lt "${3:-100}" ]; do sleep 0.1; i=$((i + 1)); done
-  grep -qF -- "$2" "$1" 2>/dev/null
-}
 # chat_ingest MACHINE ENVFILE OUT EXPECT: run chat, ingest ENVFILE once the banner shows, quit once EXPECT shows
 chat_ingest() {
   { wait_for "$3" 'telex chat: talking to'; ingest_in "$1" "$2" >/dev/null 2>&1; wait_for "$3" "$4"; echo /quit; } | tx "$1" chat >"$3" 2>&1
@@ -955,6 +956,105 @@ for combo in "--save-patches=$T/ddA/o1 --save-patches $T/ddA/o2" "--save-patches
 done
 fails "repeated --save-patches creates no directory" test -e "$T/ddA/o1" -o -e "$T/ddA/o2"
 fails "recv --save-patches=-x dies" tx ddA recv --save-patches=-x
+
+# ---- P1: exact options, --opt=value, bare --, --help everywhere
+fresh_machine xoA >/dev/null
+fresh_machine xoB >/dev/null
+tx xoA init --peer user@host --name xoa >/dev/null 2>&1
+tx xoB init --peer user@host --name xob >/dev/null 2>&1
+xo_one_line() { # CMD...: exits 1 with exactly one "telex: " line on stderr, no backtrace
+  local out rc
+  out="$(tx xoA "$@" 2>&1 >/dev/null </dev/null)"
+  rc=$?
+  [ "$rc" = "1" ] && [ "$(grep -c '' <<<"$out")" = "1" ] && grep -q '^telex: ' <<<"$out" && ! grep -qE '\.rb:[0-9]|OptionParser' <<<"$out"
+}
+ok "init rejects an abbreviated --pe" xo_one_line init --pe x@y
+ok "init --pe names the option" grep -qxF 'telex: invalid option: --pe' <<<"$(tx xoA init --pe x@y 2>&1)"
+ok "init rejects an abbreviated --na" xo_one_line init --peer x@y --na n
+ok "init rejects an unknown option" xo_one_line init --peer x@y --bogus
+ok "send rejects an abbreviated --ty" xo_one_line send --ty patch hi
+ok "send rejects an abbreviated --pat" xo_one_line send --pat /dev/null
+ok "send rejects an abbreviated --di" xo_one_line send --di
+ok "send rejects an abbreviated --t" xo_one_line send --t x hi
+ok "send rejects a short option" xo_one_line send -x hi
+ok "recv still rejects an abbreviated --al" xo_one_line recv --al
+ok "send --version is an invalid option" grep -qxF 'telex: invalid option: --version' <<<"$(tx xoA send --version 2>&1)"
+ok "init --version is an invalid option" xo_one_line init --version
+ok "recv --version is an invalid option" xo_one_line recv --version
+ok "flush --version is a one-line error" xo_one_line flush --version
+ok "flush --version says flush takes no arguments" grep -qxF 'telex: flush takes no arguments (got: --version)' <<<"$(tx xoA flush --version 2>&1)"
+ok "send --all=1 style: a flag with a value is rejected" xo_one_line recv --all=1
+ok "send --type nope is still one clean line" xo_one_line send --type nope hi
+ok "init --peer with no value is one clean line" xo_one_line init --peer
+
+# --opt=value for init and send
+fresh_machine xoC >/dev/null
+tx xoC init --peer=a@b --name=carol --remote-cmd=/x/telex --ssh-opt=-i --ssh-opt=/k/key >/dev/null 2>&1
+ok "init --peer=VALUE stores the peer" test "$(json_get "$T/xoC/config.json" peer 2>/dev/null)" = "a@b"
+ok "init --name=VALUE stores the name" test "$(json_get "$T/xoC/config.json" name 2>/dev/null)" = "carol"
+ok "init --remote-cmd=VALUE stores it" test "$(json_get "$T/xoC/config.json" remote_cmd 2>/dev/null)" = "/x/telex"
+ok "init --ssh-opt=VALUE is repeatable" test "$(ruby -Eutf-8 -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["ssh_opts"].join(",")' "$T/xoC/config.json")" = "-i,/k/key"
+ok "init --peer VALUE (separate argument) still works" tx xoC init --peer d@e --name x
+ok "init accepts a dash-led value after a space" test "$(tx xoC init --peer d@e --ssh-opt -i >/dev/null 2>&1; ruby -Eutf-8 -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["ssh_opts"].join(",")' "$T/xoC/config.json")" = "-i"
+export FAKE_PEER_HOME="$T/xoB"
+export FAKE_SSH_LOG="$T/xo.log"
+: >"$FAKE_SSH_LOG"
+ok "send --to=HOST delivers" tx xoA send --to=other@host "eq-to"
+ok "send --to=HOST uses HOST after --" test "$(grep -x -A1 -e '--' "$FAKE_SSH_LOG" | tail -1)" = "other@host"
+unset FAKE_SSH_LOG
+ok "send --type=prompt delivers" tx xoA send --type=prompt "eq-type"
+ok "send --type=prompt sets the type" test "$(ruby -Eutf-8 -rjson -e 'puts JSON.parse(File.readlines(ARGV[0]).last)["type"]' "$T/xoB/inbox.jsonl")" = "prompt"
+printf 'diff --git a/x b/x\n+eq\n' >"$T/xo.patch"
+ok "send --patch=FILE delivers" tx xoA send --patch="$T/xo.patch"
+ok "send --patch=FILE sets type patch" test "$(ruby -Eutf-8 -rjson -e 'puts JSON.parse(File.readlines(ARGV[0]).last)["type"]' "$T/xoB/inbox.jsonl")" = "patch"
+ok "send --to= (empty) is rejected as empty" grep -qxF 'telex: --to must not be empty' <<<"$(tx xoA send --to= hi 2>&1)"
+
+# bare -- ends the options in send
+b0="$(inbox_lines xoB)"
+ok "send -- TEXT delivers dash-led text" tx xoA send -- "-starts-with-dash"
+ok "send -- TEXT sent exactly that text" inbox_has xoB "-starts-with-dash"
+ok "send -- TEXT added one line" test "$(inbox_lines xoB)" = "$((b0 + 1))"
+ok "send --type prompt -- --x joins the rest as text" tx xoA send --type prompt -- --not-an-option "and more"
+ok "send -- joined its words" inbox_has xoB "--not-an-option and more"
+ok "send - after -- still means stdin" bash -c 'printf "stdin-after-dashdash" | TELEX_HOME="$1" TELEX_SSH="$2" "$3" send -- -' _ "$T/xoA" "$ROOT/test/fake_ssh" "$ROOT/bin/telex"
+ok "send -- - read stdin" inbox_has xoB "stdin-after-dashdash"
+ok "send - (no --) still means stdin" bash -c 'printf "plain-stdin" | TELEX_HOME="$1" TELEX_SSH="$2" "$3" send -' _ "$T/xoA" "$ROOT/test/fake_ssh" "$ROOT/bin/telex"
+ok "send - read stdin" inbox_has xoB "plain-stdin"
+ok "init -- ends options" tx xoC init --peer d@e -- ignored
+unset FAKE_PEER_HOME
+
+# -h / --help on every subcommand: usage, exit 0, nothing else happens
+fresh_machine hpA >/dev/null
+hp_usage="$(tx hpA help 2>&1)"
+for hc in init send recv flush outbox watch chat ingest; do
+  for hf in -h --help; do
+    hp_out="$(printf '%s' '{"id":"hp1","body":"must-not-ingest"}' | tx hpA $hc $hf 2>"$T/hp.err")"
+    hp_rc=$?
+    ok "$hc $hf exits 0" test "$hp_rc" = "0"
+    ok "$hc $hf prints the main usage" test "$hp_out" = "$hp_usage"
+    ok "$hc $hf prints nothing on stderr" test ! -s "$T/hp.err"
+  done
+done
+ok "help on an uninitialised machine wrote nothing" test -z "$(ls "$T/hpA")"
+ok "send --help is not optparse's banner" grep -q '^Usage:' <<<"$(tx hpA send --help 2>&1)"
+ok "send --help after other valid options still prints usage" test "$(tx hpA send --type prompt --help 2>&1)" = "$hp_usage"
+ok "send -- --help sends --help as text" env FAKE_PEER_HOME="$T/xoB" TELEX_HOME="$T/xoA" TELEX_SSH="$ROOT/test/fake_ssh" "$ROOT/bin/telex" send -- --help
+ok "send -- --help delivered the text" inbox_has xoB "--help"
+ok "recv -- --help takes no arguments" grep -qxF 'telex: recv takes no arguments (got: --help)' <<<"$(tx xoA recv -- --help 2>&1)"
+
+# commands without options or arguments
+for nc in flush outbox watch chat ingest; do
+  ok "$nc with an argument is one clean line" xo_one_line $nc extra
+  ok "$nc names the argument" grep -qxF "telex: $nc takes no arguments (got: extra)" <<<"$(tx xoA $nc extra 2>&1 </dev/null)"
+  ok "$nc --bogus is the same error" grep -qxF "telex: $nc takes no arguments (got: --bogus)" <<<"$(tx xoA $nc --bogus 2>&1 </dev/null)"
+  ok "$nc with two arguments lists both" grep -qxF "telex: $nc takes no arguments (got: a b)" <<<"$(tx xoA $nc a b 2>&1 </dev/null)"
+done
+ok "chat with an argument does not start the REPL" test -z "$(tx xoA chat x 2>&1 </dev/null | grep 'talking to')"
+ok "ingest with an argument ingests nothing" test "$(printf '%s' '{"id":"na1","body":"x"}' | tx xoA ingest extra >/dev/null 2>&1; inbox_lines xoA)" = "0"
+ok "plain ingest still works" bash -c 'printf "%s" "{\"id\":\"na2\",\"body\":\"x\"}" | TELEX_HOME="$1" "$2" ingest' _ "$T/xoA" "$ROOT/bin/telex"
+ok "watch still works with no arguments" tx xoA watch
+fails "chat with an argument prints no bye" grep -q 'bye' <<<"$(tx xoA chat x 2>&1 </dev/null)"
+fails "chat --help prints no bye" grep -q 'bye' <<<"$(tx xoA chat --help 2>&1 </dev/null)"
 
 # ---- summary ---------------------------------------------------------------
 

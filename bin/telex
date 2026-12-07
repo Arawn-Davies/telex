@@ -15,7 +15,6 @@
 require "open3"
 require "json"
 require "time"
-require "optparse"
 require "fileutils"
 require "securerandom"
 require "digest"
@@ -101,16 +100,83 @@ def default_name
   ENV["TELEX_NAME"] || (`whoami`.strip rescue nil) || "unknown"
 end
 
+# --- argument parsing --------------------------------------------------------
+# One parser for every command that takes options. Ruby 3.1's optparse cannot do
+# exact matching and still handle a bare "--" or "--opt=value", and its default
+# matching accepts abbreviations, so telex does its own: options match exactly,
+# "--opt value" and "--opt=value" both work, a bare "--" ends the options, and
+# -h / --help print the usage and exit 0 (before anything else is touched).
+#
+# spec maps an option name to :flag, :value (takes the next argument whatever it
+# looks like) or :dir_value (takes the next argument only if it does not start
+# with "-"; the value is nil otherwise). Returns [[[name, value], ...], rest]:
+# the options in the order given, then the positional arguments.
+def parse_args(args, spec)
+  pairs = []
+  rest = []
+  i = 0
+  while i < args.length
+    a = args[i]
+    i += 1
+    if a == "--"
+      rest.concat(args[i..])
+      break
+    elsif a == "-h" || a == "--help"
+      puts USAGE
+      exit 0
+    elsif a.start_with?("--")
+      name, eq, inline = a.partition("=")
+      kind = spec[name]
+      die "invalid option: #{a}" unless kind
+
+      if kind == :flag
+        die "needless argument: #{a}" unless eq.empty?
+        pairs << [name, true]
+      elsif !eq.empty?
+        pairs << [name, inline]
+      elsif kind == :dir_value
+        if i < args.length && !args[i].start_with?("-")
+          pairs << [name, args[i]]
+          i += 1
+        else
+          pairs << [name, nil]
+        end
+      else
+        die "missing argument: #{name}" if i >= args.length
+        pairs << [name, args[i]]
+        i += 1
+      end
+    elsif a.start_with?("-") && a != "-"
+      die "invalid option: #{a}"
+    else
+      rest << a
+    end
+  end
+  [pairs, rest]
+end
+
+# For commands that take nothing: -h / --help print the usage, anything else dies.
+def no_arguments!(cmd, args)
+  if args.include?("-h") || args.include?("--help")
+    puts USAGE
+    exit 0
+  end
+  die "#{cmd} takes no arguments (got: #{args.join(" ")})" unless args.empty?
+end
+
 # --- init ---------------------------------------------------------------
 
 def cmd_init(args)
   opts = { name: default_name, remote_cmd: "telex", ssh_opts: [] }
-  OptionParser.new do |o|
-    o.on("--peer TARGET") { |v| opts[:peer] = v.strip }
-    o.on("--name NAME") { |v| opts[:name] = v }
-    o.on("--remote-cmd CMD") { |v| opts[:remote_cmd] = v }
-    o.on("--ssh-opt OPT") { |v| opts[:ssh_opts] << v }
-  end.parse!(args)
+  pairs, = parse_args(args, "--peer" => :value, "--name" => :value, "--remote-cmd" => :value, "--ssh-opt" => :value)
+  pairs.each do |name, v|
+    case name
+    when "--peer" then opts[:peer] = v.strip
+    when "--name" then opts[:name] = v
+    when "--remote-cmd" then opts[:remote_cmd] = v
+    when "--ssh-opt" then opts[:ssh_opts] << v
+    end
+  end
 
   die "--peer is required, e.g. telex init --peer user@host" unless opts[:peer]
   die "--peer must not be empty" if opts[:peer].empty?
@@ -148,7 +214,8 @@ def normalise_envelope(payload)
   }
 end
 
-def cmd_ingest(_args)
+def cmd_ingest(args)
+  no_arguments!("ingest", args)
   raw = $stdin.binmode.read(MAX_ENVELOPE_BYTES + 1) || +""
   die "envelope exceeds #{MAX_ENVELOPE_BYTES} bytes" if raw.bytesize > MAX_ENVELOPE_BYTES
   raw.force_encoding(Encoding::UTF_8)
@@ -333,18 +400,27 @@ end
 # --- send -----------------------------------------------------------------
 
 def cmd_send(args)
-  cfg = load_config
-  peer = cfg["peer"]
   to_given = nil
   type = "message"
   patch_file = nil
   use_diff = false
-  OptionParser.new do |o|
-    o.on("--to HOST") { |v| to_given = v.strip }
-    o.on("--type TYPE", TYPES) { |v| type = v }
-    o.on("--patch FILE") { |v| patch_file = v; type = "patch" }
-    o.on("--diff") { use_diff = true; type = "patch" }
-  end.parse!(args)
+  pairs, args = parse_args(args, "--to" => :value, "--type" => :value, "--patch" => :value, "--diff" => :flag)
+  pairs.each do |name, v|
+    case name
+    when "--to" then to_given = v.strip
+    when "--type"
+      die "invalid argument: --type #{v}" unless TYPES.include?(v)
+      type = v
+    when "--patch"
+      patch_file = v
+      type = "patch"
+    when "--diff"
+      use_diff = true
+      type = "patch"
+    end
+  end
+  cfg = load_config
+  peer = cfg["peer"]
   die "--to must not be empty" if to_given&.empty?
 
   # The outbox has no destination: it only ever holds messages for the
@@ -400,14 +476,16 @@ end
 
 # --- flush / outbox ---------------------------------------------------------
 
-def cmd_flush(_args)
+def cmd_flush(args)
+  no_arguments!("flush", args)
   cfg = load_config
   delivered = flush_outbox(cfg)
   pending = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE).size : 0
   puts "telex flush: delivered #{delivered}, #{pending} still pending" if delivered.zero? || pending.positive?
 end
 
-def cmd_outbox(_args)
+def cmd_outbox(args)
+  no_arguments!("outbox", args)
   lines = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : []
   return puts("(outbox empty)") if lines.empty?
 
@@ -496,49 +574,25 @@ rescue SystemCallError => e
 end
 
 def cmd_recv(args)
-  load_config # just to give a clean error if uninitialized
   show_all = false
   as_json = false
   save_dir = nil
-  save_given = false
-  # A bare "--" ends the options (optparse's exact mode mishandles it).
-  # --save-patches takes its value here, in either "=" or separate-argument
-  # form: optparse's exact mode rejects the "=" form, and one value only.
-  after_dashdash = []
-  if (d = args.index("--"))
-    after_dashdash = args[(d + 1)..]
-    args = args[0...d]
-  end
   save_count = 0
-  rest = []
-  k = 0
-  while k < args.length
-    a = args[k]
-    k += 1
-    if a.start_with?("--save-patches=")
+  pairs, rest = parse_args(args, "--all" => :flag, "--json" => :flag, "--save-patches" => :dir_value)
+  pairs.each do |name, v|
+    case name
+    when "--all" then show_all = true
+    when "--json" then as_json = true
+    when "--save-patches"
       save_count += 1
-      save_dir = a.split("=", 2)[1]
-    elsif a == "--save-patches"
-      save_count += 1
-      if k < args.length && !args[k].start_with?("-")
-        save_dir = args[k]
-        k += 1
-      end
-    else
-      rest << a
+      save_dir = v
     end
   end
   die "--save-patches given more than once" if save_count > 1
+  die "recv takes no arguments (got: #{rest.join(" ")})" unless rest.empty?
 
   save_given = save_count.positive?
-  args = rest
-  OptionParser.new do |o|
-    o.require_exact = true
-    o.on("--all") { show_all = true }
-    o.on("--json") { as_json = true }
-  end.parse!(args)
-  args += after_dashdash
-  die "recv takes no arguments (got: #{args.join(" ")})" unless args.empty?
+  load_config # just to give a clean error if uninitialized
 
   if save_given
     die "--save-patches needs a directory argument" if save_dir.nil? || save_dir.strip.empty? || save_dir.start_with?("-")
@@ -592,7 +646,8 @@ def cmd_recv(args)
   shown.positive?
 end
 
-def cmd_watch(_args)
+def cmd_watch(args)
+  no_arguments!("watch", args)
   cfg = load_config
   delivered = flush_outbox(cfg, quiet: true)
   found = cmd_recv([])
@@ -608,7 +663,12 @@ end
 # doesn't touch the shared `recv` cursor (it tails the inbox on its own),
 # so chatting never marks messages "already seen" for an agent's `watch`.
 
-def cmd_chat(_args)
+def cmd_chat(args)
+  no_arguments!("chat", args) # before the session: its ensure prints "bye"
+  chat_session
+end
+
+def chat_session
   cfg = load_config
   peer = cfg["peer"]
   stop = false
@@ -747,8 +807,6 @@ def main
   else
     die "unknown command '#{cmd}' — run: telex help"
   end
-rescue OptionParser::ParseError => e
-  die e.message
 end
 
 main
