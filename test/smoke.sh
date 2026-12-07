@@ -1102,6 +1102,104 @@ ok "6 rounds of 3 concurrent recvs: no message shown twice" test "$sl_dups" = "0
 ok "6 rounds of 3 concurrent recvs: every message shown once" test "$sl_lost" = "0"
 ok "the cursor ends at the line count" test "$(cat "$T/sl2/state")" = "400"
 
+# ---- P3: one flusher at a time (flush.lock)
+# no_overlap LOG: no envelope id has a second "start" before its "end"
+no_overlap() {
+  ruby -e 'open = {}; bad = 0
+    File.readlines(ARGV[0]).each do |l|
+      kind, id = l.split
+      if kind == "start" then bad += 1 if open[id]; open[id] = true else open.delete(id) end
+    end
+    exit(bad.zero? ? 0 : 1)' "$1"
+}
+fresh_machine flA >/dev/null
+fresh_machine flB >/dev/null
+tx flA init --peer user@host --name fla >/dev/null 2>&1
+tx flB init --peer user@host --name flb >/dev/null 2>&1
+export FAKE_PEER_HOME="$T/flB"
+FAL="$T/fl.attempts"
+: >"$FAL"
+FAKE_SSH_MODE=down tx flA send "fl-m1" >/dev/null 2>&1
+FAKE_SSH_MODE=down tx flA send "fl-m2" >/dev/null 2>&1
+ok "flush.lock case: two messages queued" test "$(outbox_lines flA)" = "2"
+FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 tx flA flush >"$T/fl.bg" 2>&1 &
+fl_bg=$!
+wait_for "$FAL" start
+fl2_out="$(FAKE_SSH_ATTEMPT_LOG="$FAL" tx flA flush 2>&1)"
+fl2_rc=$?
+ok "a busy flush exits 0" test "$fl2_rc" = "0"
+ok "a busy flush says another process is flushing" test "$fl2_out" = "telex flush: another telex process is flushing the outbox"
+ok "the first flush was still running when the second returned" kill -0 "$fl_bg"
+fl3_err="$(FAKE_SSH_ATTEMPT_LOG="$FAL" tx flA send "fl-m3" 2>&1 >/dev/null)"
+fl3_rc=$?
+ok "a send during a flush exits 0" test "$fl3_rc" = "0"
+ok "a send during a flush warns it was queued" grep -q 'queued' <<<"$fl3_err"
+ok "the queued warning gives the reason" grep -qF 'another telex process is flushing the outbox' <<<"$fl3_err"
+ok "the send did not deliver directly" test "$(body_count flB inbox fl-m3)" = "0"
+ok "the send queued its message" test "$(body_count flA outbox fl-m3)" = "1"
+wait "$fl_bg"
+ok "the background flush finished cleanly" test "$(grep -c '^flushed queued' "$T/fl.bg")" = "2"
+tx flA flush >/dev/null 2>&1
+ok "after a final flush the outbox is empty" test "$(outbox_lines flA)" = "0"
+ok "the peer got each message exactly once, in order" test "$(ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["body"] }.join(",")' "$T/flB/inbox.jsonl")" = "fl-m1,fl-m2,fl-m3"
+ok "no envelope id was in flight twice at once" no_overlap "$FAL"
+ok "flush.lock is 0600" mode_is 600 "$T/flA/flush.lock"
+
+# watch skips its flush when the lock is busy, and still checks the inbox
+FAKE_SSH_MODE=down tx flA send "fl-m4" >/dev/null 2>&1
+: >"$FAL"
+FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 tx flA flush >"$T/fl.bg" 2>&1 &
+fl_bg=$!
+wait_for "$FAL" start
+printf '%s' '{"id":"flw1","from":"x","body":"fl-watch-inbound"}' | tx flA ingest >/dev/null 2>&1
+flw_out="$(FAKE_SSH_ATTEMPT_LOG="$FAL" tx flA watch 2>&1)"
+flw_rc=$?
+ok "watch with a busy flush lock exits 0" test "$flw_rc" = "0"
+ok "watch with a busy flush lock still checks the inbox" grep -q 'fl-watch-inbound' <<<"$flw_out"
+fails "watch with a busy flush lock does not flush" grep -q 'flushed' <<<"$flw_out"
+ok "watch with a busy flush lock says new messages" grep -q 'new messages above' <<<"$flw_out"
+wait "$fl_bg"
+ok "no id in flight twice with watch" no_overlap "$FAL"
+ok "watch left m4 for the real flusher" test "$(body_count flB inbox fl-m4)" = "1"
+
+# chat queues instead of overtaking while the lock is busy
+FAKE_SSH_MODE=down tx flA send "fl-m5" >/dev/null 2>&1
+: >"$FAL"
+FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 tx flA flush >"$T/fl.bg" 2>&1 &
+fl_bg=$!
+wait_for "$FAL" start
+flc_out="$(printf 'fl-chat-line\n' | FAKE_SSH_ATTEMPT_LOG="$FAL" tx flA chat 2>&1)"
+ok "chat during a flush queued the line" grep -qF 'another telex process is flushing the outbox' <<<"$flc_out"
+ok "chat during a flush did not deliver it directly" test "$(body_count flB inbox fl-chat-line)" = "0"
+ok "chat during a flush put it in the outbox" test "$(body_count flA outbox fl-chat-line)" = "1"
+wait "$fl_bg"
+tx flA flush >/dev/null 2>&1
+ok "chat line arrives after the earlier message" test "$(ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["body"] }.last(2).join(",")' "$T/flB/inbox.jsonl")" = "fl-m5,fl-chat-line"
+ok "no id in flight twice with chat" no_overlap "$FAL"
+
+# the lock is held across the delivery of a send's own message
+: >"$FAL"
+FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 tx flA send "fl-slow-send" >"$T/fl.bg" 2>&1 &
+fl_bg=$!
+wait_for "$FAL" start
+flx_out="$(tx flA flush 2>&1)"
+ok "a flush during a slow send's delivery backs off" test "$flx_out" = "telex flush: another telex process is flushing the outbox"
+wait "$fl_bg"
+ok "the slow send delivered" test "$(body_count flB inbox fl-slow-send)" = "1"
+
+# send --to another peer neither flushes nor needs the lock
+FAKE_SSH_MODE=down tx flA send "fl-m6" >/dev/null 2>&1
+fl_hold="$T/fl.held"
+rm -f "$fl_hold"
+ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT, 0o600); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 1.5' "$T/flA/flush.lock" "$fl_hold" &
+fl_holder=$!
+wait_for "$fl_hold" held
+ok "send --to another peer ignores the flush lock" tx flA send --to other@host "fl-to-other"
+ok "send --to another peer delivered" inbox_has flB "fl-to-other"
+wait "$fl_holder"
+tx flA flush >/dev/null 2>&1
+unset FAKE_PEER_HOME
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"

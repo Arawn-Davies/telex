@@ -189,7 +189,7 @@ def cmd_init(args)
   save_config(cfg)
   [INBOX_FILE, OUTBOX_FILE, STATE_FILE].each { |f| File.open(f, "a", 0o600) {} }
   File.chmod(0o700, CONFIG_DIR)
-  [CONFIG_FILE, INBOX_FILE, OUTBOX_FILE, STATE_FILE, OUTBOX_LOCK, STATE_LOCK].each { |f| File.chmod(0o600, f) if File.exist?(f) }
+  [CONFIG_FILE, INBOX_FILE, OUTBOX_FILE, STATE_FILE, OUTBOX_LOCK, STATE_LOCK, FLUSH_LOCK].each { |f| File.chmod(0o600, f) if File.exist?(f) }
 
   puts "telex initialized: name=#{opts[:name]} peer=#{opts[:peer]}"
 end
@@ -353,6 +353,21 @@ def with_outbox_lock
   end
 end
 
+FLUSH_LOCK = File.join(CONFIG_DIR, "flush.lock")
+FLUSH_BUSY = "another telex process is flushing the outbox"
+
+# Runs the block holding flush.lock (non-blocking) and yields whether it was
+# obtained: only one process at a time works through the outbox, so a message
+# is never in flight twice and nothing overtakes a queued message. The lock is
+# held for the whole block, ssh calls included; it is a different lock from
+# outbox.lock, which still must never be held around ssh.
+def with_flush_lock
+  ensure_config_dir
+  File.open(FLUSH_LOCK, File::RDWR | File::CREAT, 0o600) do |lock|
+    yield(lock.flock(File::LOCK_EX | File::LOCK_NB) ? true : false)
+  end
+end
+
 STATE_LOCK = File.join(CONFIG_DIR, "state.lock")
 
 # Runs the block holding an exclusive lock on state.lock: the recv cursor (and
@@ -472,18 +487,34 @@ def cmd_send(args)
   size = envelope.to_json.bytesize
   die "message too large: envelope is #{size} bytes, limit is #{MAX_ENVELOPE_BYTES} bytes" if size > MAX_ENVELOPE_BYTES
 
-  # Try any already-queued messages first so delivery stays in order.
+  # Try any already-queued messages first so delivery stays in order. The
+  # flush lock is held across that flush and this message's own delivery; if
+  # another process holds it, delivering directly would overtake the queue, so
+  # the message is queued instead.
   peer_cfg = cfg.merge("peer" => peer)
-  flush_outbox(peer_cfg, quiet: true) unless override
+  result =
+    if override
+      deliver(envelope, peer_cfg)
+    else
+      with_flush_lock do |locked|
+        if locked
+          flush_outbox(peer_cfg, quiet: true)
+          deliver(envelope, peer_cfg)
+        else
+          :busy
+        end
+      end
+    end
 
-  if deliver(envelope, peer_cfg) == :delivered
+  if result == :delivered
     puts "sent (#{type}) to #{peer} [#{envelope["id"]}] (#{body.bytesize} bytes)"
   elsif override
     die "delivery to #{peer} failed — not queued (--to overrides the configured peer, " \
         "and the outbox only holds messages for #{cfg["peer"]})"
   else
     queue_outbox(envelope)
-    warn "telex: delivery to #{peer} failed right now — queued [#{envelope["id"]}]. " \
+    why = result == :busy ? "deferred (#{FLUSH_BUSY})" : "failed right now"
+    warn "telex: delivery to #{peer} #{why} — queued [#{envelope["id"]}]. " \
          "It'll go out via `telex flush` or the next `telex watch` poll — nothing is lost."
   end
 end
@@ -493,9 +524,13 @@ end
 def cmd_flush(args)
   no_arguments!("flush", args)
   cfg = load_config
-  delivered = flush_outbox(cfg)
-  pending = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE).size : 0
-  puts "telex flush: delivered #{delivered}, #{pending} still pending" if delivered.zero? || pending.positive?
+  with_flush_lock do |locked|
+    return puts("telex flush: #{FLUSH_BUSY}") unless locked
+
+    delivered = flush_outbox(cfg)
+    pending = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE).size : 0
+    puts "telex flush: delivered #{delivered}, #{pending} still pending" if delivered.zero? || pending.positive?
+  end
 end
 
 def cmd_outbox(args)
@@ -665,7 +700,8 @@ end
 def cmd_watch(args)
   no_arguments!("watch", args)
   cfg = load_config
-  delivered = flush_outbox(cfg, quiet: true)
+  # a busy flush lock means another process is already flushing: skip it
+  delivered = with_flush_lock { |locked| locked ? flush_outbox(cfg, quiet: true) : 0 }
   found = cmd_recv([])
   bits = []
   bits << "flushed #{delivered} queued" if delivered.positive?
@@ -735,10 +771,17 @@ def chat_session
       puts "  (message too large: #{size} bytes, limit is #{MAX_ENVELOPE_BYTES} bytes — skipped)"
       next
     end
-    flush_outbox(cfg, quiet: true)
-    unless deliver(envelope, cfg) == :delivered
+    result = with_flush_lock do |locked|
+      if locked
+        flush_outbox(cfg, quiet: true)
+        deliver(envelope, cfg)
+      else
+        :busy
+      end
+    end
+    unless result == :delivered
       queue_outbox(envelope)
-      puts "  (#{peer} delivery failed — queued, will retry)"
+      puts(result == :busy ? "  (#{FLUSH_BUSY} — queued, will retry)" : "  (#{peer} delivery failed — queued, will retry)")
     end
   end
 ensure

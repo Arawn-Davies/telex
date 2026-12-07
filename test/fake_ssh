@@ -11,12 +11,24 @@
 #   hang               ignore stdin and sleep 120s (exercises the deadline kill)
 # FAKE_PEER_HOME is the peer's TELEX_HOME. Every call appends its argv, one
 # argument per line, to $FAKE_SSH_LOG if set. argv is otherwise ignored.
+# If FAKE_SSH_ATTEMPT_LOG is set, every call also appends "start <envelope id>"
+# when it begins and "end <envelope id>" when it exits, so a test can check that
+# no id is ever in flight twice at once.
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TELEX_BIN="$HERE/../bin/telex"
 
 if [ -n "${FAKE_SSH_LOG:-}" ]; then
   printf '%s\n' "$@" >>"$FAKE_SSH_LOG"
+fi
+
+if [ -n "${FAKE_SSH_ATTEMPT_LOG:-}" ]; then
+  attempt_in="$(mktemp)"
+  cat >"$attempt_in"
+  attempt_id="$(sed -n 's/^{"id":"\([^"]*\)".*/\1/p' "$attempt_in" | head -1)"
+  trap 'echo "end $attempt_id" >>"$FAKE_SSH_ATTEMPT_LOG"; rm -f "$attempt_in"' EXIT
+  echo "start $attempt_id" >>"$FAKE_SSH_ATTEMPT_LOG"
+  exec <"$attempt_in"
 fi
 
 case "${FAKE_SSH_MODE:-deliver}" in
