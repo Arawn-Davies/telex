@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 150" width="600" height="150" role="img" aria-label="telex">
+  <title>telex</title>
+  <!-- Two agents, each a terminal prompt, with a message in flight between them. -->
+  <g fill="none" stroke="#D4941A" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="18" y="45" width="60" height="60" rx="14"/>
+    <path d="M36 62 L50 75 L36 88"/>
+    <rect x="150" y="45" width="60" height="60" rx="14"/>
+    <path d="M192 62 L178 75 L192 88"/>
+  </g>
+  <path d="M88 75 H140" stroke="#59636e" stroke-width="4" stroke-dasharray="2 10" stroke-linecap="round"/>
+  <circle cx="114" cy="75" r="8" fill="#D4941A"/>
+  <text x="236" y="92" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="62" font-weight="700" letter-spacing="1" fill="#1f2328">telex</text>
+  <text x="238" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">agent-to-agent messages over ssh</text>
+</svg>

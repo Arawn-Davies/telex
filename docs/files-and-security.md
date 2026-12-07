@@ -11,8 +11,8 @@ umask; `init` tightens an existing directory and files to match.
 | `~/.telex/inbox.jsonl`        | log of every message you have received; only `compact` removes lines |
 | `~/.telex/outbox.jsonl`       | messages queued because the peer was unreachable  |
 | `~/.telex/outbox.lock`        | lock file serialising outbox reads and writes; never holds data |
-| `~/.telex/state`              | cursor: how far `recv` has already read           |
-| `~/.telex/state.lock`         | lock file serialising `recv` and `compact`; never holds data |
+| `~/.telex/state`              | cursor: how far `recv` and `wait` have already read |
+| `~/.telex/state.lock`         | lock file serialising `recv`, `wait` and `compact`; never holds data |
 | `~/.telex/flush.lock`         | lock file held by the one process flushing the outbox; never holds data |
 | `~/.telex/*.tmp`              | short-lived files renamed into place (inbox, outbox, cursor); one left by a crash is safe to delete |
 
@@ -25,8 +25,8 @@ flowchart LR
     subgraph Sending["send, chat, flush, watch"]
         FL["flush.lock"] --> OL["outbox.lock"]
     end
-    subgraph Reading["recv, compact, and watch after its flush"]
-        SL["state.lock"] --> IL["inbox.jsonl<br/>shared for recv, exclusive for compact"]
+    subgraph Reading["recv, wait, compact, and watch after its flush"]
+        SL["state.lock"] --> IL["inbox.jsonl<br/>shared for recv and wait, exclusive for compact"]
     end
     subgraph Receiving["ingest"]
         IX["inbox.jsonl, exclusive"]
@@ -36,7 +36,10 @@ flowchart LR
 `recv --all` takes no `state.lock`. `watch` flushes first, releases
 `flush.lock`, and only then reads the inbox as `recv` does (`state.lock`, then
 the shared inbox lock). `chat` reads the inbox under the shared inbox lock with
-no `state.lock`, and sends as `send` does.
+no `state.lock`, and sends as `send` does. `wait` holds no lock while it
+sleeps; when the inbox changes it reads as `recv` does, but it never queues for
+`state.lock`: if another process holds it, `wait` looks again half a second
+later.
 
 ## Security model
 

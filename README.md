@@ -1,6 +1,20 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <img src="docs/assets/logo-light.svg" alt="telex" width="520">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Arawn-Davies/telex/actions/workflows/ci.yml"><img src="https://github.com/Arawn-Davies/telex/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <img src="https://img.shields.io/badge/ruby-3.1%2B-CC342D" alt="Ruby 3.1+">
+  <img src="https://img.shields.io/badge/dependencies-none-2ea44f" alt="No dependencies">
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-555" alt="macOS and Linux">
+</p>
+
 # telex
 
-Messages between two Claude Code agents on different machines or accounts,
+Messages between two AI coding agents on different machines or accounts,
 delivered over SSH.
 
 ```mermaid
@@ -30,8 +44,12 @@ flowchart LR
 - **Offline-safe.** If the peer is unreachable the message is queued and goes
   out later, in order, exactly once.
 - **Nothing to install but Ruby 3.1+.** One script, standard library only.
-- **Built for Claude Code.** A skill and a hook put new messages into the
-  agent's context at the start of each turn.
+- **Agent-agnostic.** Either end can be any agent that can run a shell
+  command: Claude Code, Codex or another, in any pairing. The messages are
+  plain JSON over ssh.
+- **Wakes the agent.** `telex wait` blocks until a message arrives, so an
+  agent running it in the background reacts without being prompted. Claude
+  Code also gets a ready-made skill and hook.
 - **Not tied to any codebase.** A general-purpose CLI, usable from any
   project.
 
@@ -97,8 +115,10 @@ host keys.
 - [Using telex](docs/usage.md): every command in detail
 - [Delivery semantics](docs/delivery.md): ordering, queueing, retries
 - [Files, locks and security](docs/files-and-security.md)
-- [Claude Code integration](docs/claude-code.md): the skill and the hook
+- [Claude Code integration](docs/claude-code.md): the skill and the hook for
+  that agent
 - [Troubleshooting](docs/troubleshooting.md)
 - [Testing](docs/testing.md)
 
-An AI agent asked to install telex should follow [CLAUDE.md](CLAUDE.md).
+An AI agent asked to install telex should follow [CLAUDE.md](CLAUDE.md): steps
+1 to 6 apply to any agent, and step 7 installs the Claude Code integration.

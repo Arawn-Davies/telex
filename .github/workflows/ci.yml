@@ -13,8 +13,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides whether the change touches anything but documentation. The suite
+  # is skipped for a documentation-only change (*.md, docs/, LICENSE, *.svg).
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then base="$PR_BASE"; else base="$PUSH_BEFORE"; fi
+          # if the range cannot be read, treat the change as code and run everything
+          if files="$(git diff --name-only "$base" "$HEAD_SHA" 2>/dev/null)" && [ -n "$files" ]; then
+            if printf '%s\n' "$files" | grep -qvE '(\.md$|^docs/|^LICENSE$|\.svg$)'; then code=true; else code=false; fi
+          else
+            code=true
+          fi
+          printf '%s\n' "$files"
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   smoke:
     name: smoke (${{ matrix.os }}, ruby ${{ matrix.ruby }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -34,12 +64,21 @@ jobs:
       - name: Smoke suite
         run: bash test/smoke.sh
 
-  # The one check the branch ruleset requires: green only if every smoke job is.
+  # The one check the branch ruleset requires: green if every smoke job passed,
+  # or if the suite was skipped because only documentation changed.
   ci-passed:
     name: ci-passed
     if: always()
-    needs: smoke
+    needs: [changes, smoke]
     runs-on: ubuntu-latest
     steps:
-      - name: Every smoke job passed
-        run: test "${{ needs.smoke.result }}" = "success"
+      - name: Suite passed, or was skipped for a documentation-only change
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          SMOKE: ${{ needs.smoke.result }}
+        run: |
+          echo "changes=$CHANGES code=$CODE smoke=$SMOKE"
+          if [ "$SMOKE" = "success" ]; then exit 0; fi
+          if [ "$CHANGES" = "success" ] && [ "$CODE" = "false" ] && [ "$SMOKE" = "skipped" ]; then exit 0; fi
+          exit 1
