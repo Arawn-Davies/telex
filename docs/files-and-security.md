@@ -41,7 +41,7 @@ no `state.lock`, and sends as `send` does.
 ## Security model
 
 Authentication and encryption are SSH's. Nothing listens on any port for
-telex and nothing runs in the background. The receiving side authorises a
+telex and delivery needs no daemon. The receiving side authorises a
 dedicated key with `command=...,restrict`, so that key can only run
 `telex ingest`: no shell, no forwarding, no pty. telex does not add its own
 authentication, encryption or tokens.

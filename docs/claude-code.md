@@ -41,3 +41,7 @@ The hook prints nothing when telex is not installed, not initialised or has no
 new messages. Patch bodies are not put into context (only their size); bodies
 over 4000 characters are cut, with a pointer to `telex recv --all`.
 
+The hook only fires when a prompt is submitted. To be woken by a message while
+idle, the skill has the agent keep `telex wait --json` running as a background
+task: it exits when a message arrives, which wakes the agent, and the agent
+starts it again after handling the message.

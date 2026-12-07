@@ -365,10 +365,14 @@ tx lkA init --peer user@host --name lka >/dev/null 2>&1
 tx lkB init --peer user@host --name lkb >/dev/null 2>&1
 FAKE_SSH_MODE=down tx lkA send "lockmark-m1" >/dev/null 2>&1
 ok "lock case: first message queued" test "$(outbox_lines lkA)" = "1"
-FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 FAKE_PEER_HOME="$T/lkB" tx lkA flush >/dev/null 2>&1 &
-sleep 1
+rm -f "$T/lk.gate"
+: >"$T/lk.att"
+FAKE_SSH_ATTEMPT_LOG="$T/lk.att" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/lk.gate" FAKE_PEER_HOME="$T/lkB" tx lkA flush >/dev/null 2>&1 &
+lk_bg=$!
+wait_for "$T/lk.att" start
 FAKE_SSH_MODE=down tx lkA send "lockmark-m2" >/dev/null 2>&1
-wait
+: >"$T/lk.gate"
+wait "$lk_bg"
 ok "concurrent flush delivered m1 exactly once" test "$(body_count lkB inbox lockmark-m1)" = "1"
 ok "concurrent send survives the flush and is drained by it: outbox empty" test "$(outbox_lines lkA)" = "0"
 ok "the concurrent send reached the peer exactly once" test "$(body_count lkB inbox lockmark-m2)" = "1"
@@ -1277,11 +1281,14 @@ tx flA init --peer user@host --name fla >/dev/null 2>&1
 tx flB init --peer user@host --name flb >/dev/null 2>&1
 export FAKE_PEER_HOME="$T/flB"
 FAL="$T/fl.attempts"
+# The holder's ssh waits for fl.gate, which each case opens only after the
+# other process has done its part: nothing depends on how fast a process starts.
 : >"$FAL"
 FAKE_SSH_MODE=down tx flA send "fl-m1" >/dev/null 2>&1
 FAKE_SSH_MODE=down tx flA send "fl-m2" >/dev/null 2>&1
 ok "flush.lock case: two messages queued" test "$(outbox_lines flA)" = "2"
-FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 tx flA flush >"$T/fl.bg" 2>&1 &
+rm -f "$T/fl.gate"
+FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/fl.gate" tx flA flush >"$T/fl.bg" 2>&1 &
 fl_bg=$!
 wait_for "$FAL" start
 fl2_out="$(FAKE_SSH_ATTEMPT_LOG="$FAL" tx flA flush 2>&1)"
@@ -1296,6 +1303,7 @@ ok "a send during a flush warns it was queued" grep -q 'queued' <<<"$fl3_err"
 ok "the queued warning gives the reason" grep -qF 'another telex process is flushing the outbox' <<<"$fl3_err"
 ok "the send did not deliver directly" test "$(body_count flB inbox fl-m3)" = "0"
 ok "the send queued its message" test "$(body_count flA outbox fl-m3)" = "1"
+: >"$T/fl.gate"
 wait "$fl_bg"
 ok "the background flush finished cleanly, draining the message queued meanwhile" test "$(grep -c '^flushed queued' "$T/fl.bg")" = "3"
 tx flA flush >/dev/null 2>&1
@@ -1307,7 +1315,8 @@ ok "flush.lock is 0600" mode_is 600 "$T/flA/flush.lock"
 # watch skips its flush when the lock is busy, and still checks the inbox
 FAKE_SSH_MODE=down tx flA send "fl-m4" >/dev/null 2>&1
 : >"$FAL"
-FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 tx flA flush >"$T/fl.bg" 2>&1 &
+rm -f "$T/fl.gate"
+FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/fl.gate" tx flA flush >"$T/fl.bg" 2>&1 &
 fl_bg=$!
 wait_for "$FAL" start
 printf '%s' '{"id":"flw1","from":"x","body":"fl-watch-inbound"}' | tx flA ingest >/dev/null 2>&1
@@ -1317,6 +1326,7 @@ ok "watch with a busy flush lock exits 0" test "$flw_rc" = "0"
 ok "watch with a busy flush lock still checks the inbox" grep -q 'fl-watch-inbound' <<<"$flw_out"
 fails "watch with a busy flush lock does not flush" grep -q 'flushed' <<<"$flw_out"
 ok "watch with a busy flush lock says new messages" grep -q 'new messages above' <<<"$flw_out"
+: >"$T/fl.gate"
 wait "$fl_bg"
 ok "no id in flight twice with watch" no_overlap "$FAL"
 ok "watch left m4 for the real flusher" test "$(body_count flB inbox fl-m4)" = "1"
@@ -1324,13 +1334,15 @@ ok "watch left m4 for the real flusher" test "$(body_count flB inbox fl-m4)" = "
 # chat queues instead of overtaking while the lock is busy
 FAKE_SSH_MODE=down tx flA send "fl-m5" >/dev/null 2>&1
 : >"$FAL"
-FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 tx flA flush >"$T/fl.bg" 2>&1 &
+rm -f "$T/fl.gate"
+FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/fl.gate" tx flA flush >"$T/fl.bg" 2>&1 &
 fl_bg=$!
 wait_for "$FAL" start
 flc_out="$(printf 'fl-chat-line\n' | FAKE_SSH_ATTEMPT_LOG="$FAL" tx flA chat 2>&1)"
 ok "chat during a flush queued the line" grep -qF 'another telex process is flushing the outbox' <<<"$flc_out"
 ok "chat during a flush did not deliver it directly" test "$(body_count flB inbox fl-chat-line)" = "0"
 ok "chat during a flush put it in the outbox" test "$(body_count flA outbox fl-chat-line)" = "1"
+: >"$T/fl.gate"
 wait "$fl_bg"
 tx flA flush >/dev/null 2>&1
 ok "chat line arrives after the earlier message" test "$(ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["body"] }.last(2).join(",")' "$T/flB/inbox.jsonl")" = "fl-m5,fl-chat-line"
@@ -1338,11 +1350,13 @@ ok "no id in flight twice with chat" no_overlap "$FAL"
 
 # the lock is held across the delivery of a send's own message
 : >"$FAL"
-FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 tx flA send "fl-slow-send" >"$T/fl.bg" 2>&1 &
+rm -f "$T/fl.gate"
+FAKE_SSH_ATTEMPT_LOG="$FAL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/fl.gate" tx flA send "fl-slow-send" >"$T/fl.bg" 2>&1 &
 fl_bg=$!
 wait_for "$FAL" start
 flx_out="$(tx flA flush 2>&1)"
 ok "a flush during a slow send's delivery backs off" test "$flx_out" = "telex flush: another telex process is flushing the outbox"
+: >"$T/fl.gate"
 wait "$fl_bg"
 ok "the slow send delivered" test "$(body_count flB inbox fl-slow-send)" = "1"
 
@@ -1621,26 +1635,35 @@ tx drD init --peer user@host --name drd >/dev/null 2>&1
 export FAKE_PEER_HOME="$T/drD"
 FAKE_SSH_MODE=down tx drC send "F-1" >/dev/null 2>&1
 : >"$DRL"
-FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.6 tx drC flush >/dev/null 2>&1 &
+rm -f "$T/dr.gate"
+# the holder's ssh waits for the gate, which opens only once the second send has
+# queued its message: no margin to lose on a slow machine
+FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/dr.gate" tx drC flush >/dev/null 2>&1 &
 dr_a=$!
 wait_for "$DRL" start 50
 FAKE_SSH_MODE=down tx drC send "F-2" >/dev/null 2>&1
+: >"$T/dr.gate"
 wait "$dr_a"
 ok "flush drains a message queued during it: outbox empty" test "$(outbox_lines drC)" = "0"
 ok "flush drains a message queued during it: delivered in order" test "$(peer_bodies drD)" = "F-1,F-2"
 # watch as the holder
 FAKE_SSH_MODE=down tx drC send "W-1" >/dev/null 2>&1
 : >"$DRL"
-FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.6 tx drC watch >/dev/null 2>&1 &
+rm -f "$T/dr.gate"
+# the holder's ssh waits for the gate, which opens only once the second send has
+# queued its message: no margin to lose on a slow machine
+FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/dr.gate" tx drC watch >/dev/null 2>&1 &
 dr_a=$!
 wait_for "$DRL" start 50
 FAKE_SSH_MODE=down tx drC send "W-2" >/dev/null 2>&1
+: >"$T/dr.gate"
 wait "$dr_a"
 ok "watch drains a message queued during it: outbox empty" test "$(outbox_lines drC)" = "0"
 ok "watch drains a message queued during it: delivered in order" test "$(peer_bodies drD)" = "F-1,F-2,W-1,W-2"
 # chat as the holder: its own line is delivered slowly, a message queued meanwhile is drained
 : >"$DRL"
-{ echo "C-1"; wait_for "$DRL" start 50; FAKE_SSH_MODE=down tx drC send "C-2" >/dev/null 2>&1; } | FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.6 tx drC chat >/dev/null 2>&1
+rm -f "$T/dr.gate"
+{ echo "C-1"; wait_for "$DRL" start 50; FAKE_SSH_MODE=down tx drC send "C-2" >/dev/null 2>&1; : >"$T/dr.gate"; } | FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_GATE="$T/dr.gate" tx drC chat >/dev/null 2>&1
 ok "chat drains a message queued during its delivery: outbox empty" test "$(outbox_lines drC)" = "0"
 ok "chat drains a message queued during its delivery: delivered in order" test "$(peer_bodies drD)" = "F-1,F-2,W-1,W-2,C-1,C-2"
 
@@ -1649,13 +1672,15 @@ fresh_machine f3A >/dev/null
 tx f3A init --peer user@host --name f3a >/dev/null 2>&1
 F3L="$T/f3.att"
 : >"$F3L"
-FAKE_SSH_ATTEMPT_LOG="$F3L" FAKE_SSH_MODE=slowdown FAKE_SSH_DELAY=1.5 tx f3A send "f3-msg" >/dev/null 2>&1 &
+rm -f "$T/f3.gate"
+FAKE_SSH_ATTEMPT_LOG="$F3L" FAKE_SSH_MODE=slowdown FAKE_SSH_GATE="$T/f3.gate" tx f3A send "f3-msg" >/dev/null 2>&1 &
 f3_a=$!
 wait_for "$F3L" start 50
 rm -f "$T/f3.held"
 ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT, 0o600); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 3' "$T/f3A/outbox.lock" "$T/f3.held" &
 f3_h=$!
 wait_for "$T/f3.held" held
+: >"$T/f3.gate" # the delivery fails only now, with outbox.lock already held
 wait_for "$F3L" end 50
 sleep 0.3
 run_bounded 6 "$T/f3.flush" tx f3A flush
@@ -2919,12 +2944,151 @@ ok "README says a signal queues the message and telex dies by the signal" grep -
 ok "SKILL.md says a signal queues the message" grep -q 'interrupted' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
 }
 
+part_p31() {
+# ---- wait: block until a message arrives, then show it like recv
+wt_env() { printf '{"id":"%s","from":"peer","type":"message","body":"%s"}' "$1" "$2" >"$T/$1.json"; }
+fresh_machine wtA >/dev/null
+tx wtA init --peer user@host --name wta >/dev/null 2>&1
+
+wt_out="$(tx wtA wait --timeout 0.3 2>&1)"; wt_rc=$?
+ok "[wait] exits 2 when the timeout passes with nothing new" test "$wt_rc" = "2"
+ok "[wait] prints nothing on a timeout" test -z "$wt_out"
+
+wt_env wt1 wait-one
+ingest_in wtA "$T/wt1.json" >/dev/null
+wt_out="$(tx wtA wait --timeout 5 2>&1)"; wt_rc=$?
+ok "[wait] returns at once, exit 0, when a message is already unread" test "$wt_rc" = "0"
+ok "[wait] shows the message as recv does" grep -q 'wait-one' <<<"$wt_out"
+ok "[wait] marked it read" grep -q '(no new messages)' <<<"$(tx wtA recv 2>&1)"
+
+# An unread line that is not JSON makes wait warn once and go on waiting. The
+# warning also shows that its first look at the inbox is over, so what follows
+# really is a wake-up from blocking and not the already-unread path.
+printf 'not json\n' >>"$T/wtA/inbox.jsonl"
+tx wtA wait --json --timeout 30 >"$T/wt.out" 2>"$T/wt.err" &
+wt_pid=$!
+ok "[wait] warns about an unreadable line" wait_for "$T/wt.err" 'skipping unreadable inbox line' 300
+ok "[wait] goes on blocking after an unreadable line" kill -0 "$wt_pid"
+ok "[wait] has printed nothing on stdout while blocking" test ! -s "$T/wt.out"
+wt_env wt2 wait-two
+ingest_in wtA "$T/wt2.json" >/dev/null
+wait "$wt_pid"; wt_rc=$?
+ok "[wait] wakes and exits 0 when a message arrives" test "$wt_rc" = "0"
+ok "[wait] --json prints the arriving message as one JSON object" test "$(json_get "$T/wt.out" body)" = "wait-two"
+ok "[wait] warned about the unreadable line once only" test "$(grep -c 'skipping unreadable' "$T/wt.err")" = "1"
+ok "[wait] the arriving message is marked read" grep -q '(no new messages)' <<<"$(tx wtA recv 2>&1)"
+
+printf 'not json either\n' >>"$T/wtA/inbox.jsonl"
+wt_out="$(tx wtA wait --timeout 1 2>/dev/null)"; wt_rc=$?
+ok "[wait] an unreadable line alone does not end the wait" test "$wt_rc" = "2"
+ok "[wait] and prints nothing on stdout" test -z "$wt_out"
+
+wt_env wt3 wait-three; wt_env wt4 wait-four
+ingest_in wtA "$T/wt3.json" >/dev/null; ingest_in wtA "$T/wt4.json" >/dev/null
+tx wtA wait --json --timeout 5 >"$T/wt.multi" 2>/dev/null
+ok "[wait] shows every unread message in one wake" test "$(grep -c '"body":"wait-\(three\|four\)"' "$T/wt.multi")" = "2"
+
+tx wtA wait --timeout=0.3 >/dev/null 2>&1; ok "[wait] accepts --timeout=N" test "$?" = "2"
+tx wtA wait --timeout .3 >/dev/null 2>&1; ok "[wait] accepts a timeout written as .3" test "$?" = "2"
+
+# --timeout holds while another process keeps state.lock (a recv left in a pager)
+wt_env wt5 wait-five
+ingest_in wtA "$T/wt5.json" >/dev/null
+ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 8' "$T/wtA/state.lock" "$T/wt.held" &
+wt_holder=$!
+wait_for "$T/wt.held" held
+wt_start=$SECONDS
+wt_out="$(tx wtA wait --timeout 1 2>&1)"; wt_rc=$?
+ok "[wait] times out, exit 2, while state.lock is held elsewhere" test "$wt_rc" = "2"
+ok "[wait] did so without waiting for the lock" test "$((SECONDS - wt_start))" -lt 5
+ok "[wait] printed nothing meanwhile" test -z "$wt_out"
+kill "$wt_holder" 2>/dev/null; wait "$wt_holder" 2>/dev/null
+ok "[wait] shows the message once the lock is free" grep -q 'wait-five' <<<"$(tx wtA wait --timeout 5 2>&1)"
+
+# a reader that has gone away (broken pipe): exit 1, quiet, and the message
+# stays unread. `true` has exited long before the message arrives.
+{ tx wtA wait --timeout 20 2>"$T/wt.pipe.err"; echo $? >"$T/wt.pipe.rc"; } | true &
+wt_pp=$!
+sleep 0.5
+wt_env wt6 wait-six
+ingest_in wtA "$T/wt6.json" >/dev/null
+wait "$wt_pp" 2>/dev/null
+ok "[wait] exits 1 when nothing reads its output any more" test "$(cat "$T/wt.pipe.rc" 2>/dev/null)" = "1"
+ok "[wait] is quiet about it" test ! -s "$T/wt.pipe.err"
+ok "[wait] leaves the message unread then" grep -q 'wait-six' <<<"$(tx wtA recv 2>&1)"
+
+# TERM while blocking: dies by the signal, no backtrace
+printf 'still not json\n' >>"$T/wtA/inbox.jsonl"
+tx wtA wait --timeout 30 >"$T/wt.sig.out" 2>"$T/wt.sig.err" &
+wt_pid=$!
+wait_for "$T/wt.sig.err" 'skipping unreadable inbox line' 300
+kill -TERM "$wt_pid"; wait "$wt_pid"; wt_rc=$?
+ok "[wait] dies by TERM while blocking" test "$wt_rc" = "143"
+ok "[wait] prints no backtrace when signalled" test "$(wc -l <"$T/wt.sig.err" | tr -d ' ')" = "1"
+
+# compact then an arrival that brings the inbox back to the very same size
+fresh_machine wtC >/dev/null
+tx wtC init --peer user@host --name wtc >/dev/null 2>&1
+wt_env wc1 aaaa
+ingest_in wtC "$T/wc1.json" >/dev/null
+tx wtC recv >/dev/null 2>&1
+printf 'not json\n' >>"$T/wtC/inbox.jsonl"
+tx wtC wait --json --timeout 30 >"$T/wc.out" 2>"$T/wc.err" &
+wt_pid=$!
+wait_for "$T/wc.err" 'skipping unreadable inbox line' 300
+# the warning is printed while wait still holds state.lock: stop it only once
+# the lock is free again, or compact below would block behind a stopped process
+wc_i=0
+until ruby -e 'exit(File.open(ARGV[0], File::RDWR).flock(File::LOCK_EX | File::LOCK_NB) ? 0 : 1)' "$T/wtC/state.lock" 2>/dev/null || [ "$wc_i" -ge 100 ]; do sleep 0.1; wc_i=$((wc_i + 1)); done
+kill -STOP "$wt_pid"
+wc_before="$(wc -c <"$T/wtC/inbox.jsonl" | tr -d ' ')"
+tx wtC compact --keep 0 >/dev/null 2>&1
+fresh_machine wtD >/dev/null
+wt_env wc2 b
+ingest_in wtD "$T/wc2.json" >/dev/null
+wc_probe="$(wc -c <"$T/wtD/inbox.jsonl" | tr -d ' ')"
+wc_body="$(printf '%*s' "$((wc_before - wc_probe + 1))" '' | tr ' ' b)"
+wt_env wc2 "$wc_body"
+ingest_in wtC "$T/wc2.json" >/dev/null
+ok "[wait] (setup) the inbox is back to its old size after compact and one arrival" test "$(wc -c <"$T/wtC/inbox.jsonl" | tr -d ' ')" = "$wc_before"
+kill -CONT "$wt_pid"; wait "$wt_pid"; wt_rc=$?
+ok "[wait] still wakes for an arrival that restores the old size after compact" test "$wt_rc" = "0"
+ok "[wait] and shows that message" test "$(json_get "$T/wc.out" body)" = "$wc_body"
+
+# two waits at once: each message is shown by exactly one of them
+fresh_machine wtE >/dev/null
+tx wtE init --peer user@host --name wte >/dev/null 2>&1
+tx wtE wait --json --timeout 30 >"$T/we.1" 2>/dev/null &
+we_p1=$!
+tx wtE wait --json --timeout 30 >"$T/we.2" 2>/dev/null &
+we_p2=$!
+wt_env we1 pair-one
+ingest_in wtE "$T/we1.json" >/dev/null
+we_i=0; while [ ! -s "$T/we.1" ] && [ ! -s "$T/we.2" ] && [ "$we_i" -lt 300 ]; do sleep 0.1; we_i=$((we_i + 1)); done
+wt_env we2 pair-two
+ingest_in wtE "$T/we2.json" >/dev/null
+wait "$we_p1"; we_r1=$?; wait "$we_p2"; we_r2=$?
+ok "[wait] two waits both exit 0" test "$we_r1$we_r2" = "00"
+ok "[wait] the first message was shown exactly once" test "$(cat "$T/we.1" "$T/we.2" | grep -c '"body":"pair-one"')" = "1"
+ok "[wait] the second message was shown exactly once" test "$(cat "$T/we.1" "$T/we.2" | grep -c '"body":"pair-two"')" = "1"
+
+fails "[wait] rejects a positional argument" tx wtA wait now
+fails "[wait] rejects --timeout 0" tx wtA wait --timeout 0
+fails "[wait] rejects a non-numeric --timeout" tx wtA wait --timeout soon
+fresh_machine wtB >/dev/null
+fails "[wait] needs init" tx wtB wait --timeout 0.2
+ok "[wait] is in the usage text" grep -q '^  telex wait ' <<<"$(tx wtA help 2>&1)"
+ok "[wait] README or docs describe telex wait" grep -q 'telex wait' "$DOCS_MD"
+ok "[wait] SKILL.md tells the agent to keep telex wait running in the background" grep -q 'telex wait --json' "$ROOT/claude-integration/SKILL.md"
+fails "[wait] SKILL.md no longer tells the agent to drive watch with /loop" grep -q '/loop 1m /telex watch' "$ROOT/claude-integration/SKILL.md"
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31"
 # parts that take longest start first
 SLOW_FIRST="p21 p02 p24 p17 p22 p15 p19 p28 p29 p30 p25 p26 p27 p13 p10"
 

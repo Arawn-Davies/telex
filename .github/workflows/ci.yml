@@ -33,3 +33,13 @@ jobs:
           python3 -m py_compile bin/telex_hook.py
       - name: Smoke suite
         run: bash test/smoke.sh
+
+  # The one check the branch ruleset requires: green only if every smoke job is.
+  ci-passed:
+    name: ci-passed
+    if: always()
+    needs: smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every smoke job passed
+        run: test "${{ needs.smoke.result }}" = "success"

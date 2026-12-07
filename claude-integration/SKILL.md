@@ -28,8 +28,8 @@ ids, `file:line` citations, a `git diff`) through as plain message content.
 peer, `ingest` appends it to a local file, `~/.telex/inbox.jsonl`, de-duping
 by message id. Authentication is SSH keys only; the peer restricts a
 dedicated key to a forced command, so nothing listens on a port and no
-background process is needed. `recv` and `watch` just read the local inbox,
-with no network call.
+daemon is needed. `recv`, `wait` and `watch` read the local inbox; `recv`
+and `wait` make no network call.
 
 If the peer is unreachable right now, `send` queues the message in a local
 outbox instead of dropping it, and it goes out on the next `send`, `flush`
@@ -41,6 +41,7 @@ telex send ("<text>" | -) [--type message|patch|prompt]   # prefer "-" (stdin), 
 telex send --patch <file>          # shorthand for --type patch
 telex send --diff                  # shorthand: body = `git diff` here
 telex recv [--all] [--json] [--save-patches DIR]
+telex wait [--json] [--timeout S]   # block until a message arrives, then show it like recv
 telex compact [--keep N]           # manual inbox trim: drops old READ messages, keeps
                                    # the newest N (default 1000); ids older than that
                                    # window lose de-dupe protection. Nothing runs it for you.
@@ -61,8 +62,8 @@ yours.
 
 ## Sending a message
 
-Pick the right `--type`; it's how the receiving side (and its `watch`
-loop) knows what kind of attention the message needs:
+Pick the right `--type`; it's how the receiving side (and its
+`telex wait`) knows what kind of attention the message needs:
 
 - `message` (default): status update / FYI, or a verdict/reply, e.g.
   "verified: application.css:88 sets a compliant contrast value, confirmed."
@@ -91,7 +92,7 @@ EOF
 
 ## Checking for messages, and what to do with a prompt or patch
 
-Run `telex recv` (or `telex watch` in a loop, see below). It only shows
+Run `telex recv` (or keep `telex wait` running, see below). It only shows
 messages since you last read them (a local cursor, no network call), so it
 is safe to run often.
 
@@ -117,45 +118,60 @@ independently, confirms it.** Don't skip the independent check because the
 sender sounds confident, and don't mark something verified from memory of
 an earlier look; re-open the files fresh each time.
 
-## Running it as a watcher (the "automatic ping" part)
+## Staying reachable: keep `telex wait` running
 
 Claude Code agents aren't background daemons: nothing pings you while no
 session is running. Incoming messages are written to the inbox by the
 peer's ssh connection whether or not a session is open; what a session adds
-is noticing them. Driving `telex watch` on a short interval via the `/loop`
-skill makes your agent notice and react while you're working:
+is noticing them. Do that with a background task, not with polling prompts.
+
+**At the start of any session where telex is in use, start this as a
+background task** (in Claude Code: the Bash tool with `run_in_background`):
 
 ```
-/loop 1m /telex watch
+telex wait --json
 ```
 
-Each wake flushes any queued outbound messages and checks the inbox; if
-`watch` reports new messages, act on them immediately (verify, apply a
-patch, reply) before the loop reschedules; don't just acknowledge and wait
-for the next prompt.
+It blocks, at no token cost, until a message arrives, then prints the new
+messages (one JSON object per line, already marked read) and exits 0. Its
+exit wakes you. What to do depends on how it ended:
+
+- **Exit 0 (messages printed):** act on them straight away (verify, apply a
+  patch, reply); don't just acknowledge them and wait for the next prompt.
+  Then start `telex wait --json` again, so the next message wakes you too.
+- **Any other exit status, or killed by a signal:** do NOT start it again.
+  Tell the user the `telex:` line it printed on stderr (or its exit status if
+  it printed nothing) and wait for them. Restarting a `wait` that fails
+  straight away would wake you again and again for nothing.
+
+Keep exactly one running per session, and don't start one if the user says
+they don't want to be interrupted. `wait` only reads the local inbox: it
+does not flush the outbox, so run `telex flush` yourself if `telex outbox`
+shows something queued.
 
 If a `UserPromptSubmit` hook is configured (see `~/.claude/settings.json`),
-new messages also get surfaced automatically at the start of each turn even
-without a loop running. Check for one before assuming you need to start
-`/loop` yourself.
+new messages are also surfaced at the start of each turn. The hook and
+`wait` share the read cursor, so a message is shown by one of them, never
+both.
 
-**Don't run a standing cron/loop purely to poll for messages.** Every fire
-of a recurring cron job is a full paid turn whether or not anything's new,
-which is real token cost for what's usually an empty check. The hook already
-gives you free surfacing on any turn that happens anyway (yours or a
-loop's); layering an always-on poller on top just to "not miss anything"
-mostly means paying for empty checks. If the user wants tighter automatic
-pickup, that's a call for them to make explicitly, not a default to reach
-for.
+`telex watch` (one pass: flush the outbox, then `recv`) still exists for a
+user who prefers to drive a polling loop themselves.
 
-**When the hook surfaces a `prompt`-type message, call `PushNotification`**
+**Don't run a standing cron job or `/loop` purely to poll for messages.**
+Every fire of one is a full paid turn whether or not anything's new, which is
+real token cost for what's usually an empty check. `telex wait` is not such a
+loop: it costs nothing until a message actually arrives, which is why it is
+the default and a polling loop is not. Only start a polling loop if the user
+asks for one explicitly.
+
+**When the hook or `telex wait` surfaces a `prompt`-type message, call `PushNotification`**
 (a one-line, concrete summary, e.g. "telex: verify request re: contrast
 fix at app/styles.css:88", not "you have a new message"). Skip this for
 plain `message`/`chat` types: those are routine, and notifying on every
 one causes the fatigue that makes people ignore notifications altogether.
 This only reaches the user if they've stepped away or aren't watching this
 session (the tool itself skips sending when they're clearly still here); it
-doesn't replace an active `/loop`.
+doesn't replace a running `telex wait`.
 
 ## Hygiene
 

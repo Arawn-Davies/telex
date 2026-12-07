@@ -156,5 +156,6 @@ Say so explicitly rather than doing these yourself:
 - Installing the authorized_keys line on the peer (and the reverse
   direction, if both of you will send).
 - Anything on the peer machine: its install, its `init`, its key.
-- Starting a `/loop 1m /telex watch` session is a per-session choice, not
-  part of install. Mention it; don't start it unprompted.
+- The installed skill tells the agent to keep `telex wait --json` running as a
+  background task so that an arriving message wakes it. That starts per
+  session; mention it, and don't start a polling `/loop` unprompted.

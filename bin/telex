@@ -3,9 +3,9 @@
 
 # telex — messages between two Claude Code agents, delivered over SSH.
 # `send` pipes a JSON envelope into `ssh <peer> telex ingest`, which appends
-# it to the peer's local inbox; `recv`/`watch` just poll that local inbox.
-# SSH keys are the only authentication: nothing listens on any port and
-# nothing runs in the background.
+# it to the peer's local inbox; `recv`/`wait`/`watch` just read that local
+# inbox. SSH keys are the only authentication: nothing listens on any port
+# and delivery needs no daemon.
 #
 # Delivery is at-least-once and ordered: every message gets a unique id;
 # `send` queues to a local outbox and retries (via `flush` or `watch`) if
@@ -1112,7 +1112,7 @@ def cmd_recv(args)
   end
 end
 
-def recv_print(show_all, as_json, save_dir)
+def recv_print(show_all, as_json, save_dir, announce_empty: true)
   lines = read_inbox_lines_or_die
   start = 0
   unless show_all
@@ -1126,7 +1126,7 @@ def recv_print(show_all, as_json, save_dir)
   new_lines = lines[start..] || []
 
   if new_lines.empty?
-    puts "(no new messages)" unless as_json
+    puts "(no new messages)" if announce_empty && !as_json
     return false
   end
 
@@ -1160,8 +1160,75 @@ def recv_print(show_all, as_json, save_dir)
   end
 
   cursor_set(lines.length) unless show_all
-  puts "(no new messages)" if shown.zero? && !as_json
+  puts "(no new messages)" if shown.zero? && announce_empty && !as_json
   shown.positive?
+end
+
+# --- wait ---------------------------------------------------------------------
+# Blocks until a message arrives, then shows it exactly as `recv` would and
+# exits 0. Reads the local inbox only: no network, no flush. An agent runs it
+# as a background task so that an arriving message wakes it, instead of
+# polling with a prompt. While nothing changes it costs one stat per interval.
+
+WAIT_INTERVAL = 0.5 # seconds between checks of the inbox file (size and identity)
+WAIT_TIMED_OUT = 2  # exit status when --timeout passes with nothing new
+
+def unread_in_inbox?
+  count = read_inbox_lines_or_die.length
+  count > effective_cursor(cursor_get, count)
+end
+
+# The inbox file's identity and size: an append changes the size, and compact
+# puts a new file in place (a new inode), even when the size comes back the same.
+def inbox_signature
+  st = File.stat(INBOX_FILE)
+  [st.dev, st.ino, st.size]
+rescue Errno::ENOENT
+  nil
+end
+
+def cmd_wait(args)
+  as_json = false
+  timeout = nil
+  pairs, rest = parse_args(args, "--json" => :flag, "--timeout" => :value)
+  pairs.each do |name, v|
+    case name
+    when "--json" then as_json = true
+    when "--timeout"
+      timeout = Float(v, exception: false)
+      die "--timeout must be a number of seconds above 0, e.g. 30 or 0.5 (got: #{v})" unless timeout&.finite? && timeout.positive?
+    end
+  end
+  die "wait takes no arguments (got: #{rest.join(" ")})" unless rest.empty?
+  load_config
+
+  clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+  deadline = timeout && clock.call + timeout
+  seen = :unchecked
+  loop do
+    signature = inbox_signature
+    # The inbox is read (and state.lock taken) only when the file changed.
+    if signature != seen && unread_in_inbox?
+      # Never queue for state.lock: a `recv` paused in a pager may hold it for
+      # as long as it likes, and --timeout has to hold. A busy lock leaves the
+      # change unrecorded, so the next round tries again.
+      lock, got = open_lock(STATE_LOCK, File::LOCK_EX | File::LOCK_NB)
+      begin
+        if got
+          return if recv_print(false, as_json, nil, announce_empty: false)
+
+          seen = signature
+        end
+      ensure
+        lock.close
+      end
+    elsif signature != seen
+      seen = signature
+    end
+    remaining = deadline && deadline - clock.call
+    exit WAIT_TIMED_OUT if remaining && remaining <= 0
+    sleep(remaining ? [WAIT_INTERVAL, remaining].min : WAIT_INTERVAL)
+  end
 end
 
 # --- compact ------------------------------------------------------------------
@@ -1423,6 +1490,14 @@ USAGE = <<~TXT
         clash with different content becomes <id>-2.patch, -3, ...). --all
         never moves the cursor and takes no lock, so it is safe to page.
 
+    telex wait [--json] [--timeout SECONDS]
+        Blocks until a message arrives, then shows it as `recv` would (and
+        marks it read) and exits 0. Local inbox only: no network call and no
+        flush. Meant to run as an agent's background task, so an arriving
+        message wakes the agent without a polling prompt. With --timeout
+        (seconds, e.g. 30 or 0.5) it exits 2, with nothing on stdout, if
+        nothing arrived in that time.
+
     telex compact [--keep N]
         Manual inbox housekeeping; nothing runs it for you. Removes messages
         you have already read (those before the recv cursor) except the
@@ -1455,6 +1530,7 @@ def main
   when "flush" then cmd_flush(ARGV)
   when "outbox" then cmd_outbox(ARGV)
   when "recv" then cmd_recv(ARGV)
+  when "wait" then cmd_wait(ARGV)
   when "compact" then cmd_compact(ARGV)
   when "watch" then cmd_watch(ARGV)
   when "chat" then cmd_chat(ARGV)
