@@ -268,6 +268,30 @@ with a warning and stays in the file), and
 `ingest` de-dupes by id under an exclusive lock, so a retry after a lost
 acknowledgement never lands twice.
 
+One message, end to end:
+
+```mermaid
+sequenceDiagram
+    participant S as Sender
+    participant O as Sender outbox.jsonl
+    participant D as sshd on the peer
+    participant I as telex ingest
+    participant B as Peer inbox.jsonl
+    participant R as telex recv
+
+    S->>D: ssh, JSON envelope on stdin
+    D->>I: forced command, requested command ignored
+    I->>B: exclusive lock, append unless the id is already there
+    alt delivered
+        I-->>S: exit 0, new and duplicate alike
+    else unreachable or rejected
+        S->>O: queue the envelope
+        O->>D: retried in order by the next send, flush, watch or chat message
+    end
+    R->>B: read from the cursor, no network
+    R->>R: save the new cursor
+```
+
 ssh is always run as:
 
 ```
@@ -289,6 +313,25 @@ With `send --to <other target>` nothing is ever queued: a failed delivery exits 
 one that fails. A message that fails therefore holds back everything behind it,
 and `send` and `chat` queue new messages behind it instead of delivering them.
 
+How `send` and `chat` place a new message for the configured peer:
+
+```mermaid
+flowchart TD
+    A["New message"] --> B{"Is another process<br/>flushing the outbox?"}
+    B -->|yes| Q["Queue it. The flushing process delivers it,<br/>or this one does once the lock is free"]
+    B -->|no| C{"Anything readable<br/>already queued?"}
+    C -->|yes| D["Queue it behind them,<br/>then deliver the outbox in order"]
+    C -->|no| E["Deliver it directly over ssh"]
+    E -->|exit 0| OK["Delivered"]
+    E -->|fails| F["Queue it, then deliver anything<br/>other processes queued ahead of it"]
+    D -->|every delivery succeeds| OK
+    D -->|one fails| W["Stop there. That message and everything<br/>behind it stay queued for the next attempt"]
+    F --> W
+```
+
+A message that was delivered is never queued, and a queued message is in the
+outbox exactly once.
+
 `ingest` reads one JSON envelope on stdin. The whole envelope is capped at
 8 MiB; it must be a UTF-8 JSON object with a non-blank string `body`. New
 and duplicate messages both exit 0; malformed input exits 1.
@@ -308,6 +351,25 @@ umask; `init` tightens an existing directory and files to match.
 | `~/.telex/state.lock`         | lock file serialising `recv` and `compact`; never holds data |
 | `~/.telex/flush.lock`         | lock file held by the one process flushing the outbox; never holds data |
 | `~/.telex/*.tmp`              | short-lived files renamed into place (inbox, outbox, cursor); one left by a crash is safe to delete |
+
+Locks are always taken in the same order, so two telex processes cannot
+deadlock. `outbox.lock` is held only for a read or a rewrite of the outbox,
+never while ssh runs; `flush.lock` is held for the whole flush, ssh included.
+
+```mermaid
+flowchart LR
+    subgraph Sending["send, chat, flush, watch"]
+        FL["flush.lock"] --> OL["outbox.lock"]
+    end
+    subgraph Reading["recv, compact"]
+        SL["state.lock"] --> IL["inbox.jsonl<br/>shared for recv, exclusive for compact"]
+    end
+    subgraph Receiving["ingest"]
+        IX["inbox.jsonl, exclusive"]
+    end
+```
+
+`recv --all` takes no `state.lock`.
 
 ## Security model
 
@@ -342,6 +404,27 @@ The hook runs `python3 "$HOME/telex/bin/telex_hook.py"`, which runs
 itself fails, the hook adds one line with its error (the last `telex:` line of its stderr,
 else the first line; if it printed nothing, its exit status or the signal that
 killed it), so a broken inbox is not mistaken for no mail.
+
+```mermaid
+sequenceDiagram
+    participant U as You
+    participant C as Claude Code
+    participant H as telex_hook.py
+    participant T as telex recv --json
+    participant B as inbox.jsonl
+
+    U->>C: submit a prompt
+    C->>H: UserPromptSubmit hook, 10 s limit
+    H->>T: run it, give up silently after 5 s
+    T->>B: read from the cursor
+    T-->>H: new messages, one JSON object per line
+    H-->>C: additionalContext listing them, or the recv error
+    C-->>U: the turn starts with the messages in context
+```
+
+The hook prints nothing when telex is not installed, not initialised or has no
+new messages. Patch bodies are not put into context (only their size); bodies
+over 4000 characters are cut, with a pointer to `telex recv --all`.
 
 ## Troubleshooting
 
