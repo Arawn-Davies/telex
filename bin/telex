@@ -71,6 +71,7 @@ def cmd_init(args)
   end.parse!(args)
 
   die "--peer is required, e.g. telex init --peer user@host" unless opts[:peer]
+  die "--peer must not be empty" if opts[:peer].strip.empty?
   die "invalid --peer '#{opts[:peer]}' (must not start with '-')" if opts[:peer].start_with?("-")
 
   save_config("peer" => opts[:peer], "name" => opts[:name], "remote_cmd" => opts[:remote_cmd], "ssh_opts" => opts[:ssh_opts])
@@ -278,15 +279,19 @@ end
 def cmd_send(args)
   cfg = load_config
   peer = cfg["peer"]
+  to_given = nil
   type = "message"
   patch_file = nil
   use_diff = false
   OptionParser.new do |o|
-    o.on("--to HOST") { |v| peer = v }
+    o.on("--to HOST") { |v| to_given = v }
     o.on("--type TYPE", TYPES) { |v| type = v }
     o.on("--patch FILE") { |v| patch_file = v; type = "patch" }
     o.on("--diff") { use_diff = true; type = "patch" }
   end.parse!(args)
+  die "--to must not be empty" if to_given && to_given.strip.empty?
+
+  peer = to_given if to_given
   die "no peer configured — run: telex init --peer <ssh-target>" unless peer
 
   body =

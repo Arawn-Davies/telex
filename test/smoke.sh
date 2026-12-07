@@ -477,6 +477,20 @@ for case_args in "send --bogus hi" "init --peer" "send --type nope hi" "send --t
   fails "'telex $case_args' has no backtrace" grep -qE '\.rb:[0-9]|OptionParser' <<<"$op_err"
 done
 
+# blank peer / --to rejected
+fresh_machine blA >/dev/null
+for bp in "" "   "; do
+  fails "init rejects blank --peer '$bp'" tx blA init --peer "$bp" --name bl
+  ok "init blank --peer '$bp' says must not be empty" grep -qF 'telex: --peer must not be empty' <<<"$(tx blA init --peer "$bp" --name bl 2>&1)"
+done
+fails "blank init writes no config" test -f "$T/blA/config.json"
+tx blA init --peer user@host --name bl >/dev/null 2>&1
+for bt in "" "   "; do
+  fails "send rejects blank --to '$bt'" tx blA send --to "$bt" hi
+  ok "send blank --to '$bt' says must not be empty" grep -qF 'telex: --to must not be empty' <<<"$(tx blA send --to "$bt" hi 2>&1)"
+done
+ok "blank --to queues nothing" test "$(outbox_lines blA)" = "0"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"
