@@ -1,11 +1,27 @@
 #!/usr/bin/env bash
 # Smoke tests for telex. Run from anywhere: bash test/smoke.sh
-# Sections are appended in the middle; helpers on top, summary at the bottom.
+# Helpers on top, then the sections wrapped in parts, then the runner.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
+PART="${TELEX_SMOKE_PART:-}"
+if [ -n "$PART" ]; then
+  T="$TELEX_SMOKE_T/$PART"
+  mkdir -p "$T"
+else
+  T="$(mktemp -d)"
+  trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$T"' EXIT
+fi
+
+# Resolve the real ruby once and put its directory first on PATH: each of the
+# several hundred ruby invocations below would otherwise go through the rbenv
+# shim, which costs about 0.2 s a call. A ruby that is not rbenv-managed is
+# simply found where it already is.
+REAL_RUBY="$(ruby -e 'print RbConfig.ruby' 2>/dev/null)"
+if [ -n "$REAL_RUBY" ] && [ -x "$REAL_RUBY" ]; then
+  PATH="$(dirname "$REAL_RUBY"):$PATH"
+  export PATH
+fi
 
 PASS=0
 FAIL=0
@@ -71,8 +87,23 @@ wait_for() {
   grep -qF -- "$2" "$1" 2>/dev/null
 }
 
+# chat_ingest MACHINE ENVFILE OUT EXPECT: run chat, ingest ENVFILE once the banner shows, quit once EXPECT shows
+chat_ingest() {
+  { wait_for "$3" 'telex chat: talking to'; ingest_in "$1" "$2" >/dev/null 2>&1; wait_for "$3" "$4"; echo /quit; } | tx "$1" chat >"$3" 2>&1
+}
+# cp_seed MACHINE N CURSOR: an initialised machine whose inbox holds ids c1..cN, cursor CURSOR
+cp_seed() {
+  fresh_machine "$1" >/dev/null
+  tx "$1" init --peer user@host --name "$1" >/dev/null 2>&1
+  ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], (1..ARGV[1].to_i).map { |i| JSON.generate("id" => "c#{i}", "from" => "x", "at" => "t", "received_at" => "t", "type" => "message", "body" => "body c#{i}") + "\n" }.join)' "$T/$1/inbox.jsonl" "$2"
+  printf '%s' "$3" >"$T/$1/state"
+}
+inbox_ids() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| (JSON.parse(l)["id"] rescue "?") }.join(",")' "$T/$1/inbox.jsonl"; }
+
+
 # ---- sections --------------------------------------------------------------
 
+part_p01() {
 # help / rename
 help_out="$(tx a help 2>&1)"
 ok "help exits 0" tx a help
@@ -163,7 +194,9 @@ done
 wait
 ok "20 parallel distinct ingests leave 20 lines" test "$(inbox_lines q)" = "20"
 ok "parallel lines all parse and are unique" ruby -Eutf-8 -rjson -e 'ids = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }; exit(ids.uniq.size == 20 ? 0 : 1)' "$T/q/inbox.jsonl"
+}
 
+part_p02() {
 # deliver over ssh (send / flush)
 fresh_machine dA >/dev/null
 fresh_machine dB >/dev/null
@@ -295,16 +328,19 @@ unset FAKE_SSH_LOG
 if [ "${TELEX_SLOW_TESTS:-0}" = "1" ]; then
   before="$(outbox_lines dA)"
   start=$SECONDS
-  FAKE_SSH_MODE=hang tx dA send "hung" >/dev/null 2>&1
+  FAKE_SSH_MODE=hang FAKE_HANG_PID_FILE="$T/hang.pid" tx dA send "hung" >/dev/null 2>&1
   hang_rc=$?
   elapsed=$((SECONDS - start))
   ok "hung ssh send returns in under 40s" test "$elapsed" -lt 40
   ok "hung ssh send exits 0" test "$hang_rc" = "0"
   ok "hung ssh send is queued" test "$(outbox_lines dA)" = "$((before + 1))"
-  fails "hung ssh child is gone" pgrep -f 'fake_ssh|sleep 120'
+  ok "hung ssh pid was recorded" test -s "$T/hang.pid"
+  fails "hung ssh child is gone" kill -0 "$(cat "$T/hang.pid")"
 fi
 unset FAKE_PEER_HOME
+}
 
+part_p03() {
 # daemon, overlay network and token are gone
 rm_help="$(tx a help 2>&1)"
 fails "help has no [T]ailscale" grep -qi '[T]ailscale' <<<"$rm_help"
@@ -344,7 +380,9 @@ ok "saved patch has the patch body" test "$(cat "$T/pt/p/q/r/"*.patch 2>/dev/nul
 ingest_in pt "$T/norm.json" >/dev/null 2>&1
 tx pt recv --save-patches "$T/pt/p/q/r" >/dev/null 2>&1
 ok "a normal uuid id still produces <id>.patch" test -f "$T/pt/p/q/r/0b5e7c1e-4d2a-4c3b-9a11-2f6d8e7a9c01.patch"
+}
 
+part_p04() {
 # send refuses an envelope over the 8 MiB limit before touching ssh or the outbox
 fresh_machine ovA >/dev/null
 fresh_machine ovB >/dev/null
@@ -372,7 +410,9 @@ ok "chat skips an oversize line with a notice" grep -q 'too large' "$T/ovchat.ou
 ok "chat still sends the next line" test "$(inbox_lines ovB)" = "$((ov_in_before + 2))"
 ok "chat oversize line is not queued" test "$(outbox_lines ovA)" = "$ov_out_before"
 ok "chat oversize line leaves stderr empty" test ! -s "$T/ovchat.err"
+}
 
+part_p05() {
 # hook and settings snippet
 hk() { local name="$1"; shift; echo '{}' | TELEX_HOME="$T/$name" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py" "$@"; }
 hk_ctx() { python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"])'; }
@@ -430,7 +470,9 @@ puts bad.uniq
 ' "$(tx a help 2>&1)" "$ROOT/README.md" "$ROOT/claude-integration/SKILL.md" 2>&1)"
 ok "every telex command named in README and SKILL.md exists in help" test -z "$docs_cmds"
 [ -n "$docs_cmds" ] && echo "$docs_cmds" | sed 's/^/     unknown: /'
+}
 
+part_p06() {
 # unreadable lines in outbox/inbox/config do not crash
 fresh_machine uA >/dev/null
 fresh_machine uB >/dev/null
@@ -508,7 +550,9 @@ mkdir -p "$T/emptyhome/h" "$T/emptyhome/cwd"
 (cd "$T/emptyhome/cwd" && HOME="$T/emptyhome/h" TELEX_HOME= "$ROOT/bin/telex" init --peer user@host --name eh >/dev/null 2>&1)
 ok "empty TELEX_HOME falls back to ~/.telex" test -f "$T/emptyhome/h/.telex/config.json"
 fails "empty TELEX_HOME does not write into the cwd" test -e "$T/emptyhome/cwd/config.json"
+}
 
+part_p07() {
 # permissions: dir 0700, files 0600, whatever the umask
 fresh_machine pmPeer >/dev/null
 tx pmPeer init --peer user@host --name pmp >/dev/null 2>&1
@@ -542,7 +586,9 @@ done
 printf '%s' '{"id":"pm3","type":"patch","from":"x","body":"diff --git a/x b/x\n+P\n"}' | tx pmC ingest >/dev/null 2>&1
 (umask 022; tx pmC recv --save-patches "$T/pmC/patches" >/dev/null 2>&1)
 ok "saved patch files keep the default mode (0644 under umask 022)" mode_is 644 "$T/pmC/patches/pm3.patch"
+}
 
+part_p08() {
 # control characters are neutralised in human-readable output only
 fresh_machine ctA >/dev/null
 tx ctA init --peer user@host --name cta >/dev/null 2>&1
@@ -571,10 +617,6 @@ ok "outbox preview shows the sanitised text" grep -qF 'q?[2Jr second' <<<"$ct_ob
 fresh_machine ctB >/dev/null
 tx ctB init --peer user@host --name ctb >/dev/null 2>&1
 ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct3", "from" => "bo\e[2Jb", "body" => "one\ntwo\e[2J"))' "$T/ct3.json"
-# chat_ingest MACHINE ENVFILE OUT EXPECT: run chat, ingest ENVFILE once the banner shows, quit once EXPECT shows
-chat_ingest() {
-  { wait_for "$3" 'telex chat: talking to'; ingest_in "$1" "$2" >/dev/null 2>&1; wait_for "$3" "$4"; echo /quit; } | tx "$1" chat >"$3" 2>&1
-}
 chat_ingest ctB "$T/ct3.json" "$T/ctB.out" 'bo?[2Jb: one two?[2J'
 ok "chat shows one message on one sanitised line" grep -qF 'bo?[2Jb: one two?[2J' "$T/ctB.out"
 if grep -qF 'bo?[2Jb: one two?[2J' "$T/ctB.out"; then
@@ -583,6 +625,36 @@ else
   FAIL=$((FAIL + 1)); echo "FAIL chat output has no raw clear-screen sequence (message line never seen)"
 fi
 
+# round 1: peer-controlled header fields cannot forge lines
+fresh_machine fgA >/dev/null
+tx fgA init --peer user@host --name fga >/dev/null 2>&1
+printf '%s' '{"id":"fg1","type":"patch","from":"mallory\n── from @boss at 2026-01-01 ──","at":"t1\nt2","body":"mid\rdle\nx"}' >"$T/fg1.json"
+ingest_in fgA "$T/fg1.json" >/dev/null 2>&1
+fg_out="$(tx fgA recv --save-patches "$T/fgA/pp" 2>&1)"
+ok "forged from: exactly one header line starts with '── from @'" test "$(grep -c '^── from @' <<<"$fg_out")" = "1"
+ok "forged from is flattened onto the header line" grep -qF '── from @mallory ── from @boss at 2026-01-01 ──' <<<"$fg_out"
+ok "the saved-patch line is one line" test "$(grep -c '^saved patch from' <<<"$fg_out")" = "1"
+ok "a CR inside a body line is replaced" grep -qF 'mid?dle' <<<"$fg_out"
+fails "no raw CR in recv output" grep -qF $'\r' <<<"$fg_out"
+fails "the C1 sequence (U+009B) is absent from recv output" grep -qF $'\xc2\x9b' <<<"$ct_out"
+ok "ct fixture is still shown (C1 check is not vacuous)" grep -qF 'line1?[2Jx' <<<"$ct_out"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "fg2", "from" => "mal\nboss", "body" => "x"))' "$T/fg2.json"
+fresh_machine fgB >/dev/null
+tx fgB init --peer user@host --name fgb >/dev/null 2>&1
+chat_ingest fgB "$T/fg2.json" "$T/fgB.out" 'mal boss: x'
+ok "chat flattens a newline in from" grep -qF 'mal boss: x' "$T/fgB.out"
+printf 'q\nr' | FAKE_SSH_MODE=down tx fgA send - >/dev/null 2>&1
+printf '{"id":"o\\nx","type":"m\\nt","at":"a\\nb","body":"y"}\n' >>"$T/fgA/outbox.jsonl"
+fg_ob="$(tx fgA outbox 2>&1)"
+ok "outbox flattens newlines in id, type and at" grep -qF '[o x] (m t) queued at a b: y' <<<"$fg_ob"
+fresh_machine fgC >/dev/null
+tx fgC init --peer user@host --name fgc >/dev/null 2>&1
+fg_err="$(FAKE_SSH_MODE=failctl tx fgC send "z" 2>&1 >/dev/null)"
+ok "remote stderr is shown (control check is not vacuous)" grep -qF 'bo?[2Jom' <<<"$fg_err"
+fails "remote stderr has no raw ESC" grep -qF "$ESC" <<<"$fg_err"
+}
+
+part_p09() {
 # send --to a different peer never touches the configured peer's outbox
 fresh_machine toA >/dev/null
 fresh_machine toB >/dev/null
@@ -656,7 +728,9 @@ ok "chat skips an invalid UTF-8 line with a notice" grep -qF '  (message is not 
 ok "chat still sends the next line" inbox_has u8B "u8-after"
 ok "chat invalid line is not queued" test "$(outbox_lines u8A)" = "0"
 fails "chat invalid UTF-8 has no backtrace" grep -qE 'Error|\.rb:[0-9]' "$T/u8chat.err"
+}
 
+part_p10() {
 # round 1: non-ASCII data under the C locale
 fresh_machine lcA >/dev/null
 fresh_machine lcB >/dev/null
@@ -725,35 +799,9 @@ for ra in "--bogus" "--sav-patches d"; do
   ok "recv $ra prints one telex: line" test "$(grep -c '^telex: ' <<<"$rb_err")" = "1" -a "$(grep -c '' <<<"$rb_err")" = "1"
 done
 fails "recv --save-patches -x dies" tx unA recv --save-patches -x
+}
 
-# round 1: peer-controlled header fields cannot forge lines
-fresh_machine fgA >/dev/null
-tx fgA init --peer user@host --name fga >/dev/null 2>&1
-printf '%s' '{"id":"fg1","type":"patch","from":"mallory\n── from @boss at 2026-01-01 ──","at":"t1\nt2","body":"mid\rdle\nx"}' >"$T/fg1.json"
-ingest_in fgA "$T/fg1.json" >/dev/null 2>&1
-fg_out="$(tx fgA recv --save-patches "$T/fgA/pp" 2>&1)"
-ok "forged from: exactly one header line starts with '── from @'" test "$(grep -c '^── from @' <<<"$fg_out")" = "1"
-ok "forged from is flattened onto the header line" grep -qF '── from @mallory ── from @boss at 2026-01-01 ──' <<<"$fg_out"
-ok "the saved-patch line is one line" test "$(grep -c '^saved patch from' <<<"$fg_out")" = "1"
-ok "a CR inside a body line is replaced" grep -qF 'mid?dle' <<<"$fg_out"
-fails "no raw CR in recv output" grep -qF $'\r' <<<"$fg_out"
-fails "the C1 sequence (U+009B) is absent from recv output" grep -qF $'\xc2\x9b' <<<"$ct_out"
-ok "ct fixture is still shown (C1 check is not vacuous)" grep -qF 'line1?[2Jx' <<<"$ct_out"
-ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "fg2", "from" => "mal\nboss", "body" => "x"))' "$T/fg2.json"
-fresh_machine fgB >/dev/null
-tx fgB init --peer user@host --name fgb >/dev/null 2>&1
-chat_ingest fgB "$T/fg2.json" "$T/fgB.out" 'mal boss: x'
-ok "chat flattens a newline in from" grep -qF 'mal boss: x' "$T/fgB.out"
-printf 'q\nr' | FAKE_SSH_MODE=down tx fgA send - >/dev/null 2>&1
-printf '{"id":"o\\nx","type":"m\\nt","at":"a\\nb","body":"y"}\n' >>"$T/fgA/outbox.jsonl"
-fg_ob="$(tx fgA outbox 2>&1)"
-ok "outbox flattens newlines in id, type and at" grep -qF '[o x] (m t) queued at a b: y' <<<"$fg_ob"
-fresh_machine fgC >/dev/null
-tx fgC init --peer user@host --name fgc >/dev/null 2>&1
-fg_err="$(FAKE_SSH_MODE=failctl tx fgC send "z" 2>&1 >/dev/null)"
-ok "remote stderr is shown (control check is not vacuous)" grep -qF 'bo?[2Jom' <<<"$fg_err"
-fails "remote stderr has no raw ESC" grep -qF "$ESC" <<<"$fg_err"
-
+part_p11() {
 # round 1: patch filenames: long ids, symlinks, blank ids
 fresh_machine pfA >/dev/null
 tx pfA init --peer user@host --name pfa >/dev/null 2>&1
@@ -820,7 +868,9 @@ tx idA recv --all --save-patches "$T/idA/out" >/dev/null 2>&1
 tx idA recv --all --save-patches "$T/idA/out" >/dev/null 2>&1
 ok "empty stored id: patch named by 16 hex of the body hash, once" test "$(ls "$T/idA/out" | grep -cE '^[0-9a-f]{16}\.patch$')" = "1"
 ok "empty stored id: re-run is idempotent" test "$(ls "$T/idA/out" | wc -l | tr -d ' ')" = "1"
+}
 
+part_p12() {
 # round 1: config shape is validated; --peer / --to are trimmed
 fresh_machine cvA >/dev/null
 cfg_invalid() {
@@ -846,7 +896,9 @@ tx cvC init --peer user@host --name cvc >/dev/null 2>&1
 ok "send --to 'user@host ' equals the configured peer (flushes the outbox first)" env FAKE_PEER_HOME="$T/cvC" FAKE_SSH_MODE=deliver TELEX_HOME="$T/cvB" TELEX_SSH="$ROOT/test/fake_ssh" "$ROOT/bin/telex" send --to "user@host " "trim-new"
 ok "trimmed --to flushed the queued message and sent the new one" test "$(inbox_lines cvC)" = "2"
 ok "trimmed --to left the outbox empty" test "$(outbox_lines cvB)" = "0"
+}
 
+part_p13() {
 # round 2
 # N1: a FIFO at the patch name must not hang recv
 fresh_machine fiA >/dev/null
@@ -934,7 +986,9 @@ if [ "$(id -u)" != "0" ]; then
   ok "chat tailer survives an unreadable inbox and shows the next message" grep -qF 'x: POST-CHMOD' "$T/ioB.out"
   fails "chat tailer prints no backtrace for an unreadable inbox" grep -qE '\.rb:[0-9]|Errno' "$T/ioB.out"
 fi
+}
 
+part_p14() {
 # round 3
 fresh_machine ddA >/dev/null
 tx ddA init --peer user@host --name dda >/dev/null 2>&1
@@ -956,7 +1010,9 @@ for combo in "--save-patches=$T/ddA/o1 --save-patches $T/ddA/o2" "--save-patches
 done
 fails "repeated --save-patches creates no directory" test -e "$T/ddA/o1" -o -e "$T/ddA/o2"
 fails "recv --save-patches=-x dies" tx ddA recv --save-patches=-x
+}
 
+part_p15() {
 # ---- P1: exact options, --opt=value, bare --, --help everywhere
 fresh_machine xoA >/dev/null
 fresh_machine xoB >/dev/null
@@ -1055,7 +1111,9 @@ ok "plain ingest still works" bash -c 'printf "%s" "{\"id\":\"na2\",\"body\":\"x
 ok "watch still works with no arguments" tx xoA watch
 fails "chat with an argument prints no bye" grep -q 'bye' <<<"$(tx xoA chat x 2>&1 </dev/null)"
 fails "chat --help prints no bye" grep -q 'bye' <<<"$(tx xoA chat --help 2>&1 </dev/null)"
+}
 
+part_p16() {
 # ---- P2: the recv cursor is locked (state.lock)
 fresh_machine slA >/dev/null
 tx slA init --peer user@host --name sla >/dev/null 2>&1
@@ -1101,7 +1159,9 @@ done
 ok "6 rounds of 3 concurrent recvs: no message shown twice" test "$sl_dups" = "0"
 ok "6 rounds of 3 concurrent recvs: every message shown once" test "$sl_lost" = "0"
 ok "the cursor ends at the line count" test "$(cat "$T/sl2/state")" = "400"
+}
 
+part_p17() {
 # ---- P3: one flusher at a time (flush.lock)
 # no_overlap LOG: no envelope id has a second "start" before its "end"
 no_overlap() {
@@ -1199,17 +1259,10 @@ ok "send --to another peer delivered" inbox_has flB "fl-to-other"
 wait "$fl_holder"
 tx flA flush >/dev/null 2>&1
 unset FAKE_PEER_HOME
-
-# ---- P4: telex compact [--keep N]
-# cp_seed MACHINE N CURSOR: an initialised machine whose inbox holds ids c1..cN, cursor CURSOR
-cp_seed() {
-  fresh_machine "$1" >/dev/null
-  tx "$1" init --peer user@host --name "$1" >/dev/null 2>&1
-  ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], (1..ARGV[1].to_i).map { |i| JSON.generate("id" => "c#{i}", "from" => "x", "at" => "t", "received_at" => "t", "type" => "message", "body" => "body c#{i}") + "\n" }.join)' "$T/$1/inbox.jsonl" "$2"
-  printf '%s' "$3" >"$T/$1/state"
 }
-inbox_ids() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| (JSON.parse(l)["id"] rescue "?") }.join(",")' "$T/$1/inbox.jsonl"; }
 
+part_p18() {
+# ---- P4: telex compact [--keep N]
 cp_seed cpA 10 10
 cp_out="$(tx cpA compact --keep 3 2>&1)"
 cp_rc=$?
@@ -1289,7 +1342,9 @@ ok "the cursor counts only the kept complete lines" test "$(cat "$T/cpI/state")"
 ok "recv still treats the torn tail as not yet complete" grep -q 'no new messages' <<<"$(tx cpI recv 2>&1)"
 printf 'dy":"after-torn"}\n' >>"$T/cpI/inbox.jsonl"
 ok "once the torn line completes it is unread and shown" test "$(tx cpI recv --json 2>&1 | grep -c '"id":"torn"')" = "1"
+}
 
+part_p19() {
 # a process waiting on the old inode must follow the rename (deterministic)
 # holder: lock the inbox, rename NEWFILE over it, then release
 swap_holder() { # HOME HELD NEWCONTENT
@@ -1371,7 +1426,9 @@ done
 help_compact="$(tx a help 2>&1 | sed -n '/^  telex compact/,/^  telex watch/p')"
 ok "usage says compact is manual" grep -qi 'manual' <<<"$help_compact"
 ok "usage says old ids lose de-dupe protection" grep -q 'no longer de-duped' <<<"$help_compact"
+}
 
+part_p20() {
 # ---- P5: message text in argv is documented; the skill sends via stdin
 fails "SKILL.md has no telex send \"...\" example" grep -nE "telex send [\"']" "$ROOT/claude-integration/SKILL.md"
 fails "SKILL.md has no --type X \"...\" quoted-argument example" grep -nE "telex send --type [a-z]+ [\"']" "$ROOT/claude-integration/SKILL.md"
@@ -1386,8 +1443,43 @@ fresh_machine pvA >/dev/null
 tx pvA init --peer user@host --name pva >/dev/null 2>&1
 ok "the positional form still works" env FAKE_SSH_MODE=down TELEX_HOME="$T/pvA" TELEX_SSH="$ROOT/test/fake_ssh" "$ROOT/bin/telex" send "still-positional"
 ok "the positional form queued its text" test "$(body_count pvA outbox still-positional)" = "1"
+}
 
-# ---- summary ---------------------------------------------------------------
+# ---- runner ----------------------------------------------------------------
+# Each part runs in its own process with its own scratch directory, several at
+# a time, and the parent prints their output in the order of PARTS, so the
+# output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
+
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20"
+# parts that take longest start first
+SLOW_FIRST="p02 p17 p18 p19 p15 p13 p10"
+
+if [ -n "$PART" ]; then
+  "part_$PART"
+  echo "@@done"
+  exit 0
+fi
+
+JOBS="${TELEX_SMOKE_JOBS:-8}"
+order="$SLOW_FIRST"
+for p in $PARTS; do case " $SLOW_FIRST " in *" $p "*) ;; *) order="$order $p" ;; esac; done
+for p in $order; do
+  while [ "$(jobs -r | wc -l | tr -d ' ')" -ge "$JOBS" ]; do sleep 0.1; done
+  TELEX_SMOKE_PART="$p" TELEX_SMOKE_T="$T" "$BASH" "${BASH_SOURCE[0]}" >"$T/out.$p" 2>&1 &
+done
+wait
+
+for p in $PARTS; do
+  if [ "$(tail -n 1 "$T/out.$p")" = "@@done" ]; then
+    sed '$d' "$T/out.$p"
+  else
+    cat "$T/out.$p"
+    echo "FAIL part $p did not run to the end"
+  fi
+done >"$T/all.out"
+cat "$T/all.out"
+PASS=$(grep -c '^ok ' "$T/all.out")
+FAIL=$(grep -c '^FAIL ' "$T/all.out")
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

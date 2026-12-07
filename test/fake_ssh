@@ -8,7 +8,7 @@
 #   drop-after         run ingest as deliver, then exit 255 (ack lost)
 #   linger             run ingest as deliver, leave a background sleep holding our stdout/stderr (pid in $FAKE_LINGER_PID_FILE), exit with ingest's code
 #   slow               sleep ${FAKE_SSH_DELAY:-2} seconds, then behave exactly like deliver
-#   hang               ignore stdin and sleep 120s (exercises the deadline kill)
+#   hang               ignore stdin and sleep 120s (exercises the deadline kill); pid in $FAKE_HANG_PID_FILE if set
 # FAKE_PEER_HOME is the peer's TELEX_HOME. Every call appends its argv, one
 # argument per line, to $FAKE_SSH_LOG if set. argv is otherwise ignored.
 # If FAKE_SSH_ATTEMPT_LOG is set, every call also appends "start <envelope id>"
@@ -76,6 +76,7 @@ case "${FAKE_SSH_MODE:-deliver}" in
     exit $rc
     ;;
   hang)
+    [ -n "${FAKE_HANG_PID_FILE:-}" ] && echo $$ >"$FAKE_HANG_PID_FILE"
     exec sleep 120
     ;;
   *)
