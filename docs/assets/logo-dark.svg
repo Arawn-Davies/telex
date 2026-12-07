@@ -1,25 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 146" width="500" height="146" role="img" aria-label="telex">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 150" width="600" height="150" role="img" aria-label="telex">
   <title>telex</title>
-  <!-- A strip of five-hole paper tape. The holes spell TELEX in ITA2, the teleprinter code. -->
-  <rect x="8" y="20" width="194" height="106" rx="7" fill="#F2C14E"/>
-  <rect x="8" y="20" width="194" height="106" rx="7" fill="none" stroke="#C9972B" stroke-width="2"/>
-  <circle cx="30" cy="65" r="3.2" fill="#0d1117"/>
-  <circle cx="55" cy="65" r="3.2" fill="#0d1117"/>
-  <circle cx="55" cy="110" r="6.2" fill="#0d1117"/>
-  <circle cx="80" cy="65" r="3.2" fill="#0d1117"/>
-  <circle cx="80" cy="36" r="6.2" fill="#0d1117"/>
-  <circle cx="105" cy="65" r="3.2" fill="#0d1117"/>
-  <circle cx="105" cy="52" r="6.2" fill="#0d1117"/>
-  <circle cx="105" cy="110" r="6.2" fill="#0d1117"/>
-  <circle cx="130" cy="65" r="3.2" fill="#0d1117"/>
-  <circle cx="130" cy="36" r="6.2" fill="#0d1117"/>
-  <circle cx="155" cy="65" r="3.2" fill="#0d1117"/>
-  <circle cx="155" cy="36" r="6.2" fill="#0d1117"/>
-  <circle cx="155" cy="78" r="6.2" fill="#0d1117"/>
-  <circle cx="155" cy="94" r="6.2" fill="#0d1117"/>
-  <circle cx="155" cy="110" r="6.2" fill="#0d1117"/>
-  <circle cx="180" cy="65" r="3.2" fill="#0d1117"/>
-  <text x="226" y="92" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="62" font-weight="700" letter-spacing="1" fill="#e6edf3">telex</text>
-  <rect x="424" y="46" width="24" height="48" fill="#F2C14E"/>
-  <text x="228" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#9198a1">agent-to-agent messages over ssh</text>
+  <!-- Two agents, each a terminal prompt, with a message in flight between them. -->
+  <g fill="none" stroke="#F2C14E" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="18" y="45" width="60" height="60" rx="14"/>
+    <path d="M36 62 L50 75 L36 88"/>
+    <rect x="150" y="45" width="60" height="60" rx="14"/>
+    <path d="M192 62 L178 75 L192 88"/>
+  </g>
+  <path d="M88 75 H140" stroke="#9198a1" stroke-width="4" stroke-dasharray="2 10" stroke-linecap="round"/>
+  <circle cx="114" cy="75" r="8" fill="#F2C14E"/>
+  <text x="236" y="92" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="62" font-weight="700" letter-spacing="1" fill="#e6edf3">telex</text>
+  <text x="238" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#9198a1">agent-to-agent messages over ssh</text>
 </svg>
