@@ -1170,7 +1170,7 @@ end
 # as a background task so that an arriving message wakes it, instead of
 # polling with a prompt. While nothing changes it costs one stat per interval.
 
-WAIT_INTERVAL = 0.5 # seconds between checks of the inbox file's size
+WAIT_INTERVAL = 0.5 # seconds between checks of the inbox file (size and identity)
 WAIT_TIMED_OUT = 2  # exit status when --timeout passes with nothing new
 
 def unread_in_inbox?

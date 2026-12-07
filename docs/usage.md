@@ -101,7 +101,7 @@ files are not altered.
 
 **Wake on arrival.** `telex wait` blocks until a message arrives, then shows
 it exactly as `recv` would (and marks it read) and exits 0. It reads the local
-inbox only, checking the file's size twice a second, so it makes no network
+inbox only, checking the inbox file (its size and identity) twice a second, so it makes no network
 call and does not flush the outbox. An agent runs it as a background task: its
 exit wakes the agent, which handles the messages and starts it again, with no
 polling prompts.

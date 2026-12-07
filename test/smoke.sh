@@ -3006,6 +3006,10 @@ printf 'not json\n' >>"$T/wtC/inbox.jsonl"
 tx wtC wait --json --timeout 30 >"$T/wc.out" 2>"$T/wc.err" &
 wt_pid=$!
 wait_for "$T/wc.err" 'skipping unreadable inbox line' 300
+# the warning is printed while wait still holds state.lock: stop it only once
+# the lock is free again, or compact below would block behind a stopped process
+wc_i=0
+until ruby -e 'exit(File.open(ARGV[0], File::RDWR).flock(File::LOCK_EX | File::LOCK_NB) ? 0 : 1)' "$T/wtC/state.lock" 2>/dev/null || [ "$wc_i" -ge 100 ]; do sleep 0.1; wc_i=$((wc_i + 1)); done
 kill -STOP "$wt_pid"
 wc_before="$(wc -c <"$T/wtC/inbox.jsonl" | tr -d ' ')"
 tx wtC compact --keep 0 >/dev/null 2>&1
