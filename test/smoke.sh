@@ -604,11 +604,6 @@ ok "send --to other failure leaves the outbox unchanged" test "$(outbox_lines to
 ok "send --to the configured peer still flushes first" to_ov deliver --to user@host "to-same"
 ok "send --to the configured peer delivered queued + new" test "$(inbox_lines toB)" = "3"
 ok "send --to the configured peer emptied the outbox" test "$(outbox_lines toA)" = "0"
-fresh_machine toC >/dev/null
-printf '%s' '{"name":"toc"}' >"$T/toC/config.json"
-fails "send --to with no configured peer and ssh down fails" env FAKE_SSH_MODE=down TELEX_HOME="$T/toC" TELEX_SSH="$ROOT/test/fake_ssh" "$ROOT/bin/telex" send --to other@host "no-peer"
-ok "send --to with no configured peer queues nothing" test "$(outbox_lines toC)" = "0"
-
 # --save-patches hardening
 fresh_machine spA >/dev/null
 tx spA init --peer user@host --name spa >/dev/null 2>&1
@@ -826,6 +821,32 @@ tx idA recv --all --save-patches "$T/idA/out" >/dev/null 2>&1
 tx idA recv --all --save-patches "$T/idA/out" >/dev/null 2>&1
 ok "empty stored id: patch named by 16 hex of the body hash, once" test "$(ls "$T/idA/out" | grep -cE '^[0-9a-f]{16}\.patch$')" = "1"
 ok "empty stored id: re-run is idempotent" test "$(ls "$T/idA/out" | wc -l | tr -d ' ')" = "1"
+
+# round 1: config shape is validated; --peer / --to are trimmed
+fresh_machine cvA >/dev/null
+cfg_invalid() {
+  local out rc
+  out="$(tx cvA "$@" 2>&1 >/dev/null)"
+  rc=$?
+  [ "$rc" = "1" ] && [ "$(grep -c '' <<<"$out")" = "1" ] && grep -q "^telex: config $T/cvA/config.json is invalid (.*) — re-run telex init\$" <<<"$out"
+}
+for cv in '{}' '{"peer":""}' '{"peer":"  "}' '{"peer":5}' '{"peer":"a","ssh_opts":"x"}' '{"peer":"a","ssh_opts":[1]}' '{"peer":"a","remote_cmd":""}' '{"peer":"a","remote_cmd":3}' '{"peer":"a","name":5}'; do
+  printf '%s' "$cv" >"$T/cvA/config.json"
+  ok "config $cv: send is rejected cleanly" cfg_invalid send hi
+  ok "config $cv: flush is rejected cleanly" cfg_invalid flush
+  ok "config $cv: watch is rejected cleanly" cfg_invalid watch
+done
+printf '%s' '{"peer":"a","name":"n","remote_cmd":"telex","ssh_opts":["-i","k"],"extra":1}' >"$T/cvA/config.json"
+ok "a valid config is accepted" tx cvA outbox
+fresh_machine cvB >/dev/null
+tx cvB init --peer "  user@host  " --name cvb >/dev/null 2>&1
+ok "init trims --peer before storing" test "$(json_get "$T/cvB/config.json" peer)" = "user@host"
+FAKE_SSH_MODE=down tx cvB send "trim-queued" >/dev/null 2>&1
+fresh_machine cvC >/dev/null
+tx cvC init --peer user@host --name cvc >/dev/null 2>&1
+ok "send --to 'user@host ' equals the configured peer (flushes the outbox first)" env FAKE_PEER_HOME="$T/cvC" FAKE_SSH_MODE=deliver TELEX_HOME="$T/cvB" TELEX_SSH="$ROOT/test/fake_ssh" "$ROOT/bin/telex" send --to "user@host " "trim-new"
+ok "trimmed --to flushed the queued message and sent the new one" test "$(inbox_lines cvC)" = "2"
+ok "trimmed --to left the outbox empty" test "$(outbox_lines cvB)" = "0"
 
 # ---- summary ---------------------------------------------------------------
 

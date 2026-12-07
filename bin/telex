@@ -44,7 +44,24 @@ def load_config
   die "not initialized — run: telex init --peer <ssh-target>" unless File.exist?(CONFIG_FILE)
   cfg = parse_object(File.read(CONFIG_FILE))
   die "config #{CONFIG_FILE} is not valid JSON — re-run telex init" unless cfg
+
+  problem = config_problem(cfg)
+  die "config #{CONFIG_FILE} is invalid (#{problem}) — re-run telex init" if problem
   cfg
+end
+
+def blank_string?(v)
+  !v.is_a?(String) || v.strip.empty?
+end
+
+# What is wrong with the shape of a parsed config, or nil if it is fine.
+def config_problem(cfg)
+  if blank_string?(cfg["peer"]) then "peer must be a non-blank string"
+  elsif cfg.key?("ssh_opts") && !(cfg["ssh_opts"].is_a?(Array) && cfg["ssh_opts"].all?(String))
+    "ssh_opts must be an array of strings"
+  elsif cfg.key?("remote_cmd") && blank_string?(cfg["remote_cmd"]) then "remote_cmd must be a non-blank string"
+  elsif cfg.key?("name") && !cfg["name"].is_a?(String) then "name must be a string"
+  end
 end
 
 # Parses one JSONL line; returns the Hash, or nil if it is unreadable
@@ -89,14 +106,14 @@ end
 def cmd_init(args)
   opts = { name: default_name, remote_cmd: "telex", ssh_opts: [] }
   OptionParser.new do |o|
-    o.on("--peer TARGET") { |v| opts[:peer] = v }
+    o.on("--peer TARGET") { |v| opts[:peer] = v.strip }
     o.on("--name NAME") { |v| opts[:name] = v }
     o.on("--remote-cmd CMD") { |v| opts[:remote_cmd] = v }
     o.on("--ssh-opt OPT") { |v| opts[:ssh_opts] << v }
   end.parse!(args)
 
   die "--peer is required, e.g. telex init --peer user@host" unless opts[:peer]
-  die "--peer must not be empty" if opts[:peer].strip.empty?
+  die "--peer must not be empty" if opts[:peer].empty?
   die "invalid --peer '#{opts[:peer]}' (must not start with '-')" if opts[:peer].start_with?("-")
 
   save_config("peer" => opts[:peer], "name" => opts[:name], "remote_cmd" => opts[:remote_cmd], "ssh_opts" => opts[:ssh_opts])
@@ -311,18 +328,17 @@ def cmd_send(args)
   patch_file = nil
   use_diff = false
   OptionParser.new do |o|
-    o.on("--to HOST") { |v| to_given = v }
+    o.on("--to HOST") { |v| to_given = v.strip }
     o.on("--type TYPE", TYPES) { |v| type = v }
     o.on("--patch FILE") { |v| patch_file = v; type = "patch" }
     o.on("--diff") { use_diff = true; type = "patch" }
   end.parse!(args)
-  die "--to must not be empty" if to_given && to_given.strip.empty?
+  die "--to must not be empty" if to_given&.empty?
 
   # The outbox has no destination: it only ever holds messages for the
   # configured peer, so a different --to target neither flushes nor queues.
   override = !to_given.nil? && to_given != cfg["peer"]
   peer = to_given || peer
-  die "no peer configured — run: telex init --peer <ssh-target>" unless peer
 
   body =
     if patch_file
@@ -362,7 +378,7 @@ def cmd_send(args)
     puts "sent (#{type}) to #{peer} [#{envelope["id"]}] (#{body.bytesize} bytes)"
   elsif override
     die "delivery to #{peer} failed — not queued (--to overrides the configured peer, " \
-        "and the outbox only holds messages for #{cfg["peer"] || "the configured peer"})"
+        "and the outbox only holds messages for #{cfg["peer"]})"
   else
     queue_outbox(envelope)
     warn "telex: delivery to #{peer} failed right now — queued [#{envelope["id"]}]. " \
@@ -639,8 +655,8 @@ USAGE = <<~TXT
     telex watch
         One poll pass for the /loop skill: flushes the outbox, then checks
         the inbox. Exits 0 whether or not there was anything to send or
-        read; exits non-zero only if telex is not initialised or the remote
-        command is not found.
+        read; exits non-zero only if telex is not initialised, the config is
+        invalid, or the remote command is not found.
             /loop 1m /telex watch
 
     telex chat

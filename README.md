@@ -199,8 +199,8 @@ files are not altered.
 
 **Automatic pickup while working.** `telex watch` is one poll pass: it
 flushes the outbox, then runs `recv`, and exits 0 whether or not there was anything to send or read (it exits
-non-zero only if telex is not initialised or the remote command is not
-found). Drive it with
+non-zero only if telex is not initialised, the config is invalid, or the
+remote command is not found). Drive it with
 Claude Code's `/loop` skill:
 
 ```
