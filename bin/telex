@@ -18,6 +18,7 @@
 # `serve` de-dupes by id so a retried message never lands twice.
 
 require "socket"
+require "open3"
 require "net/http"
 require "json"
 require "time"
@@ -42,7 +43,7 @@ def die(msg)
 end
 
 def load_config
-  die "not initialized — run: telex init --peer <host>[:port]" unless File.exist?(CONFIG_FILE)
+  die "not initialized — run: telex init --peer <ssh-target>" unless File.exist?(CONFIG_FILE)
   JSON.parse(File.read(CONFIG_FILE))
 end
 
@@ -269,21 +270,77 @@ end
 
 # --- delivery (shared by send / flush / watch) -------------------------------
 
-def deliver(envelope, peer, token)
-  host, port = peer.split(":")
-  port ||= DEFAULT_PORT
-  uri = URI("http://#{host}:#{port}/send")
-  res = Net::HTTP.start(uri.host, uri.port, open_timeout: 5, read_timeout: 5) do |http|
-    req = Net::HTTP::Post.new(uri.path, "Content-Type" => "application/json", "Authorization" => "Bearer #{token}")
-    req.body = envelope.to_json
-    http.request(req)
-  end
-  return true if res.code.to_i == 200
-  die "peer rejected our token (401) — confirm both sides ran `init` with the same --token" if res.code.to_i == 401
+SSH_DEADLINE = 30 # seconds before a hung ssh is killed and the message queued
 
-  false
-rescue StandardError
-  false
+def ssh_argv(cfg)
+  [ENV["TELEX_SSH"] || "ssh",
+   "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5",
+   *cfg["ssh_opts"], "--", cfg["peer"], cfg["remote_cmd"] || "telex", "ingest"]
+end
+
+# Runs argv with `input` on stdin. Returns [exit_status_or_nil, stderr_string];
+# nil status means spawn failure, deadline kill, or death by signal.
+def run_ssh(argv, input)
+  stdin, out, err, waiter = Open3.popen3(*argv)
+  pipes = [stdin, out, err]
+  threads = []
+  threads << Thread.new do
+    begin
+      stdin.write(input)
+    rescue Errno::EPIPE, IOError
+      nil
+    ensure
+      stdin.close unless stdin.closed?
+    end
+  end
+  readers = [out, err].map do |io|
+    Thread.new do
+      io.read
+    rescue IOError
+      ""
+    end
+  end
+  threads.concat(readers)
+  threads.each { |t| t.report_on_exception = false }
+
+  unless waiter.join(SSH_DEADLINE)
+    begin
+      Process.kill("TERM", waiter.pid)
+      Process.kill("KILL", waiter.pid) unless waiter.join(2)
+    rescue Errno::ESRCH
+      nil
+    end
+    waiter.join
+    pipes.each { |io| io.close unless io.closed? }
+    threads.each { |t| t.join(2) }
+    return [nil, ""]
+  end
+
+  threads.each { |t| t.join(5) }
+  status = waiter.value
+  # A process ssh left behind may hold the pipes open; never wait on EOF unbounded.
+  stderr = readers[1].join(0) ? readers[1].value.to_s : ""
+  pipes.each { |io| io.close unless io.closed? }
+  [status.exitstatus, stderr]
+rescue SystemCallError
+  [nil, ""]
+end
+
+# Pipes the envelope to `ssh <peer> <remote_cmd> ingest`.
+# Returns :delivered, :unreachable (queue it) or :remote_error (queue it;
+# the first line of the remote stderr has been warned). Exit 127 dies.
+def deliver(envelope, cfg)
+  status, stderr = run_ssh(ssh_argv(cfg), envelope.to_json)
+  case status
+  when 0 then :delivered
+  when nil, 255 then :unreachable
+  when 127
+    die "remote command not found on #{cfg["peer"]} — set remote_cmd to its full path: telex init --peer #{cfg["peer"]} --remote-cmd /path/to/telex"
+  else
+    first = stderr.to_s.lines.first.to_s.strip
+    warn "telex: #{cfg["peer"]} ingest failed (exit #{status})#{first.empty? ? "" : ": #{first}"}"
+    :remote_error
+  end
 end
 
 def queue_outbox(envelope)
@@ -293,7 +350,7 @@ end
 
 # Delivers queued messages in order, stopping at the first failure (so a
 # down peer doesn't reorder delivery). Returns the number successfully sent.
-def flush_outbox(peer, token, quiet: false)
+def flush_outbox(cfg, quiet: false)
   lines = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : []
   return 0 if lines.empty?
 
@@ -301,7 +358,7 @@ def flush_outbox(peer, token, quiet: false)
   delivered = 0
   lines.each do |line|
     envelope = JSON.parse(line)
-    if remaining.empty? && deliver(envelope, peer, token)
+    if remaining.empty? && deliver(envelope, cfg) == :delivered
       delivered += 1
       puts "flushed queued (#{envelope["type"]}) [#{envelope["id"]}]" unless quiet
     else
@@ -326,7 +383,7 @@ def cmd_send(args)
     o.on("--patch FILE") { |v| patch_file = v; type = "patch" }
     o.on("--diff") { use_diff = true; type = "patch" }
   end.parse!(args)
-  die "no peer configured — run: telex init --peer <host>[:port]" unless peer
+  die "no peer configured — run: telex init --peer <ssh-target>" unless peer
 
   body =
     if patch_file
@@ -352,13 +409,14 @@ def cmd_send(args)
   }
 
   # Try any already-queued messages first so delivery stays in order.
-  flush_outbox(peer, cfg["token"], quiet: true)
+  peer_cfg = cfg.merge("peer" => peer)
+  flush_outbox(peer_cfg, quiet: true)
 
-  if deliver(envelope, peer, cfg["token"])
+  if deliver(envelope, peer_cfg) == :delivered
     puts "sent (#{type}) to #{peer} [#{envelope["id"]}] (#{body.bytesize} bytes)"
   else
     queue_outbox(envelope)
-    warn "telex: #{peer} unreachable right now — queued [#{envelope["id"]}]. " \
+    warn "telex: delivery to #{peer} failed right now — queued [#{envelope["id"]}]. " \
          "It'll go out via `telex flush` or the next `telex watch` poll — nothing is lost."
   end
 end
@@ -367,7 +425,7 @@ end
 
 def cmd_flush(_args)
   cfg = load_config
-  delivered = flush_outbox(cfg["peer"], cfg["token"])
+  delivered = flush_outbox(cfg)
   pending = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE).size : 0
   puts "telex flush: delivered #{delivered}, #{pending} still pending" if delivered.zero? || pending.positive?
 end
@@ -440,7 +498,7 @@ end
 
 def cmd_watch(_args)
   cfg = load_config
-  delivered = flush_outbox(cfg["peer"], cfg["token"], quiet: true)
+  delivered = flush_outbox(cfg, quiet: true)
   found = cmd_recv([])
   bits = []
   bits << "flushed #{delivered} queued" if delivered.positive?
@@ -491,10 +549,10 @@ def cmd_chat(_args)
 
     envelope = { "id" => SecureRandom.uuid, "from" => cfg["name"], "at" => Time.now.utc.iso8601,
                  "type" => "chat", "body" => line }
-    flush_outbox(peer, cfg["token"], quiet: true)
-    unless deliver(envelope, peer, cfg["token"])
+    flush_outbox(cfg, quiet: true)
+    unless deliver(envelope, cfg) == :delivered
       queue_outbox(envelope)
-      puts "  (#{peer} unreachable — queued, will retry)"
+      puts "  (#{peer} delivery failed — queued, will retry)"
     end
   end
 ensure

@@ -5,6 +5,8 @@
 #   missing            exit 127 (remote command not found)
 #   fail               print "boom" to stderr, exit 1
 #   drop-after         run ingest as deliver, then exit 255 (ack lost)
+#   linger             run ingest as deliver, leave a background sleep holding our stdout/stderr (pid in $FAKE_LINGER_PID_FILE), exit with ingest's code
+#   hang               ignore stdin and sleep 120s (exercises the deadline kill)
 # FAKE_PEER_HOME is the peer's TELEX_HOME. Every call appends its argv, one
 # argument per line, to $FAKE_SSH_LOG if set. argv is otherwise ignored.
 
@@ -16,7 +18,7 @@ if [ -n "${FAKE_SSH_LOG:-}" ]; then
 fi
 
 case "${FAKE_SSH_MODE:-deliver}" in
-  deliver | drop-after)
+  deliver | drop-after | linger)
     if [ -z "${FAKE_PEER_HOME:-}" ]; then
       echo "fake_ssh: FAKE_PEER_HOME is not set" >&2
       exit 2
@@ -42,6 +44,16 @@ case "${FAKE_SSH_MODE:-deliver}" in
   drop-after)
     TELEX_HOME="${FAKE_PEER_HOME:-}" "$TELEX_BIN" ingest
     exit 255
+    ;;
+  linger)
+    TELEX_HOME="${FAKE_PEER_HOME:-}" "$TELEX_BIN" ingest
+    rc=$?
+    sleep 60 &
+    [ -n "${FAKE_LINGER_PID_FILE:-}" ] && echo $! >"$FAKE_LINGER_PID_FILE"
+    exit $rc
+    ;;
+  hang)
+    exec sleep 120
     ;;
   *)
     echo "fake_ssh: unknown FAKE_SSH_MODE" >&2

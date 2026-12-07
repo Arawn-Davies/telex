@@ -144,6 +144,133 @@ wait
 ok "20 parallel distinct ingests leave 20 lines" test "$(inbox_lines q)" = "20"
 ok "parallel lines all parse and are unique" ruby -rjson -e 'ids = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }; exit(ids.uniq.size == 20 ? 0 : 1)' "$T/q/inbox.jsonl"
 
+# deliver over ssh (send / flush)
+fresh_machine dA >/dev/null
+fresh_machine dB >/dev/null
+tx dA init --peer user@host --name alice >/dev/null 2>&1
+tx dB init --peer user@host --name bob >/dev/null 2>&1
+export FAKE_PEER_HOME="$T/dB"
+outbox_lines() { if [ -f "$T/$1/outbox.jsonl" ]; then wc -l <"$T/$1/outbox.jsonl" | tr -d ' '; else echo 0; fi; }
+inbox_has() { ruby -rjson -e 'exit(File.readlines(ARGV[0]).any? { |l| JSON.parse(l)["body"] == ARGV[1] } ? 0 : 1)' "$T/$1/inbox.jsonl" "$2"; }
+
+export FAKE_SSH_LOG="$T/ssh.log"
+: >"$FAKE_SSH_LOG"
+ok "send delivers over ssh" tx dA send "hello-secretish-text"
+ok "delivered message is in peer inbox" test "$(inbox_lines dB)" = "1"
+ok "delivered message leaves outbox empty" test "$(outbox_lines dA)" = "0"
+ok "ssh argv has BatchMode=yes" grep -qx 'BatchMode=yes' "$FAKE_SSH_LOG"
+ok "ssh argv has ConnectTimeout" grep -qx 'ConnectTimeout=5' "$FAKE_SSH_LOG"
+ok "ssh argv has -- right before the peer" test "$(grep -x -A1 -e '--' "$FAKE_SSH_LOG" | tail -1)" = "user@host"
+ok "ssh argv ends with ingest" test "$(tail -1 "$FAKE_SSH_LOG")" = "ingest"
+fails "message text is not in ssh argv" grep -q 'secretish' "$FAKE_SSH_LOG"
+unset FAKE_SSH_LOG
+
+down_err="$(FAKE_SSH_MODE=down tx dA send "queued-one" 2>&1 >/dev/null)"
+down_rc=$?
+ok "send with peer down exits 0" test "$down_rc" = "0"
+ok "send with peer down queues one line" test "$(outbox_lines dA)" = "1"
+ok "send with peer down warns queued" grep -qi 'queued' <<<"$down_err"
+ok "flush with peer up empties outbox" tx dA flush
+ok "outbox empty after flush" test "$(outbox_lines dA)" = "0"
+ok "flushed message reached peer" inbox_has dB "queued-one"
+
+before="$(inbox_lines dB)"
+for n in 1 2 3; do FAKE_SSH_MODE=down tx dA send "ordered-$n" >/dev/null 2>&1; done
+ok "three messages queued while down" test "$(outbox_lines dA)" = "3"
+tx dA flush >/dev/null 2>&1
+ok "flush delivers all three" test "$(inbox_lines dB)" = "$((before + 3))"
+ok "flush preserves send order" test "$(tail -3 "$T/dB/inbox.jsonl" | ruby -rjson -e 'puts STDIN.readlines.map { |l| JSON.parse(l)["body"] }.join(",")')" = "ordered-1,ordered-2,ordered-3"
+
+before_out="$(outbox_lines dA)"
+miss_err="$(FAKE_SSH_MODE=missing tx dA send "never-queued" 2>&1 >/dev/null)"
+miss_rc=$?
+ok "missing remote command exits non-zero" test "$miss_rc" != "0"
+ok "missing remote command mentions remote_cmd" grep -q 'remote_cmd' <<<"$miss_err"
+ok "missing remote command does not queue" test "$(outbox_lines dA)" = "$before_out"
+
+fail_err="$(FAKE_SSH_MODE=fail tx dA send "boom-queued" 2>&1 >/dev/null)"
+ok "remote error queues the message" test "$(outbox_lines dA)" = "1"
+ok "remote error warning contains remote stderr" grep -q 'boom' <<<"$fail_err"
+ok "remote error warning is printed once" test "$(grep -c 'boom' <<<"$fail_err")" = "1"
+tx dA flush >/dev/null 2>&1
+
+# 127 during flush leaves the outbox intact
+FAKE_SSH_MODE=down tx dA send "keep-1" >/dev/null 2>&1
+FAKE_SSH_MODE=down tx dA send "keep-2" >/dev/null 2>&1
+FAKE_SSH_MODE=missing tx dA flush >/dev/null 2>&1
+flush_rc=$?
+ok "flush aborts non-zero on missing remote command" test "$flush_rc" != "0"
+ok "aborted flush leaves outbox intact" test "$(outbox_lines dA)" = "2"
+tx dA flush >/dev/null 2>&1
+
+# ack lost: remote wrote the message, ssh then died; retry must not duplicate
+before="$(inbox_lines dB)"
+FAKE_SSH_MODE=drop-after tx dA send "ack-lost" >/dev/null 2>&1
+ok "ack-lost send is queued" test "$(outbox_lines dA)" = "1"
+ok "ack-lost message already in peer inbox" test "$(inbox_lines dB)" = "$((before + 1))"
+tx dA flush >/dev/null 2>&1
+ok "retry after ack loss empties outbox" test "$(outbox_lines dA)" = "0"
+ok "retry after ack loss adds no second inbox line" test "$(inbox_lines dB)" = "$((before + 1))"
+
+# patch and stdin bodies
+printf 'diff --git a/x b/x\n+line\n' >"$T/p.patch"
+ok "send --patch delivers" tx dA send --patch "$T/p.patch"
+ok "patch body intact" ruby -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); exit(h["type"] == "patch" && h["body"] == File.read(ARGV[1]) ? 0 : 1)' "$T/dB/inbox.jsonl" "$T/p.patch"
+ok "send - reads stdin and delivers" bash -c 'printf "from stdin\nline2\n" | TELEX_HOME="$1" TELEX_SSH="$2" "$3" send -' _ "$T/dA" "$ROOT/test/fake_ssh" "$ROOT/bin/telex"
+ok "stdin body intact" ruby -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); exit(h["type"] == "message" && h["body"] == "from stdin\nline2\n" ? 0 : 1)' "$T/dB/inbox.jsonl"
+
+# send --to overrides the peer
+export FAKE_SSH_LOG="$T/ssh2.log"
+: >"$FAKE_SSH_LOG"
+ok "send --to delivers" tx dA send --to other@host "to-other"
+ok "send --to puts the override peer after --" test "$(grep -x -A1 -e '--' "$FAKE_SSH_LOG" | tail -1)" = "other@host"
+unset FAKE_SSH_LOG
+
+# option-like peer via --to stays a destination, after --
+export FAKE_SSH_LOG="$T/ssh4.log"
+: >"$FAKE_SSH_LOG"
+tx dA send --to -oProxyCommand=x "hi" >/dev/null 2>&1
+ok "option-like --to value is the element right after --" test "$(grep -x -A1 -e '--' "$FAKE_SSH_LOG" | tail -1)" = "-oProxyCommand=x"
+ok "option-like --to value does not appear before --" test "$(grep -n -x -e '-oProxyCommand=x' "$FAKE_SSH_LOG" | head -1 | cut -d: -f1)" -gt "$(grep -n -x -e '--' "$FAKE_SSH_LOG" | head -1 | cut -d: -f1)"
+unset FAKE_SSH_LOG
+
+# a lingering ssh grandchild holding the pipes must not stall delivery
+before_in="$(inbox_lines dB)"
+before_out="$(outbox_lines dA)"
+start=$SECONDS
+FAKE_SSH_MODE=linger FAKE_LINGER_PID_FILE="$T/linger.pid" tx dA send "linger-msg" >/dev/null 2>&1
+linger_rc=$?
+elapsed=$((SECONDS - start))
+[ -f "$T/linger.pid" ] && kill "$(cat "$T/linger.pid")" 2>/dev/null
+ok "send with a lingering pipe holder returns promptly" test "$elapsed" -lt 15
+ok "send with a lingering pipe holder exits 0" test "$linger_rc" = "0"
+ok "lingering-holder message reached the peer" test "$(inbox_lines dB)" = "$((before_in + 1))"
+ok "lingering-holder send leaves outbox unchanged" test "$(outbox_lines dA)" = "$before_out"
+
+# ssh_opts end up before the --
+fresh_machine dC >/dev/null
+tx dC init --peer user@host --name carol --ssh-opt -i --ssh-opt /k/key >/dev/null 2>&1
+export FAKE_SSH_LOG="$T/ssh3.log"
+: >"$FAKE_SSH_LOG"
+tx dC send "via-opts" >/dev/null 2>&1
+ok "ssh_opts appear in argv" grep -qx '/k/key' "$FAKE_SSH_LOG"
+ok "ssh_opts come before --" test "$(grep -n -x -e '/k/key' "$FAKE_SSH_LOG" | head -1 | cut -d: -f1)" -lt "$(grep -n -x -e '--' "$FAKE_SSH_LOG" | head -1 | cut -d: -f1)"
+unset FAKE_SSH_LOG
+
+# opt-in: deadline kill on a hung ssh (takes ~30s)
+if [ "${TELEX_SLOW_TESTS:-0}" = "1" ]; then
+  before="$(outbox_lines dA)"
+  start=$SECONDS
+  FAKE_SSH_MODE=hang tx dA send "hung" >/dev/null 2>&1
+  hang_rc=$?
+  elapsed=$((SECONDS - start))
+  ok "hung ssh send returns in under 40s" test "$elapsed" -lt 40
+  ok "hung ssh send exits 0" test "$hang_rc" = "0"
+  ok "hung ssh send is queued" test "$(outbox_lines dA)" = "$((before + 1))"
+  fails "hung ssh child is gone" pgrep -f 'fake_ssh|sleep 120'
+fi
+unset FAKE_PEER_HOME
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"
