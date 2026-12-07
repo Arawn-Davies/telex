@@ -18,6 +18,7 @@ require "time"
 require "optparse"
 require "fileutils"
 require "securerandom"
+require "digest"
 
 # Every file telex reads is UTF-8 whatever the locale; under LANG=C Ruby
 # would otherwise read it as US-ASCII and JSON.parse would reject non-ASCII.
@@ -73,6 +74,12 @@ def printable(text)
   text.to_s.scrub("?").gsub(/[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f]/, "?")
 end
 
+# printable, flattened to one line: for peer-chosen fields that sit inside a
+# single line of output (from, at, type, id), so they cannot forge lines.
+def one_line(text)
+  printable(text.to_s.scrub("?").tr("\n\r\t", " "))
+end
+
 def default_name
   ENV["TELEX_NAME"] || (`whoami`.strip rescue nil) || "unknown"
 end
@@ -108,8 +115,10 @@ MAX_ENVELOPE_BYTES = 8 * 1024 * 1024
 
 def normalise_envelope(payload)
   body = payload["body"]
+  id = payload["id"]
+  id = SecureRandom.uuid unless id.is_a?(String) && !id.strip.empty?
   {
-    "id" => payload["id"] || SecureRandom.uuid,
+    "id" => id,
     "from" => payload["from"] || "unknown",
     "at" => payload["at"] || Time.now.utc.iso8601,
     "received_at" => Time.now.utc.iso8601,
@@ -230,7 +239,7 @@ def deliver(envelope, cfg)
         "re-run telex init with the same --peer, --name and --ssh-opt options as before plus " \
         "--remote-cmd /path/to/telex, or edit remote_cmd in #{CONFIG_FILE}"
   else
-    first = stderr.to_s.lines.first.to_s.strip
+    first = one_line(stderr.to_s.scrub("?").lines.first.to_s.strip)
     warn "telex: #{cfg["peer"]} ingest failed (exit #{status})#{first.empty? ? "" : ": #{first}"}"
     :remote_error
   end
@@ -380,8 +389,8 @@ def cmd_outbox(_args)
       puts "(unreadable line #{i + 1})"
       next
     end
-    preview = printable(e["body"].to_s.tr("\n", " ")[0, 60])
-    puts "[#{e["id"]}] (#{e["type"]}) queued at #{e["at"]}: #{preview}"
+    preview = one_line(e["body"].to_s.scrub("?")[0, 60])
+    puts "[#{one_line(e["id"])}] (#{one_line(e["type"])}) queued at #{one_line(e["at"])}: #{preview}"
   end
 end
 
@@ -396,14 +405,40 @@ def cursor_set(n)
   File.write(STATE_FILE, n.to_s, perm: 0o600)
 end
 
-# First free <safe_id>.patch, <safe_id>-2.patch, ... in dir, or the first one
-# that already holds exactly this body (so re-running recv is idempotent).
-def patch_path(dir, safe_id, body)
+# File name stem for a saved patch: the id with anything outside [A-Za-z0-9_-]
+# replaced by _; ids over 64 chars are cut to 64 plus a hash of the whole id; a
+# blank id is named from a hash of the body so re-runs stay idempotent.
+def patch_basename(envelope)
+  id = envelope["id"].to_s
+  safe = id.gsub(/[^A-Za-z0-9_-]/, "_")
+  return Digest::SHA256.hexdigest(envelope["body"].to_s)[0, 16] if safe.empty?
+  return safe if safe.length <= 64
+
+  "#{safe[0, 64]}-#{Digest::SHA256.hexdigest(id)[0, 12]}"
+end
+
+def same_regular_file?(path, body)
+  File.open(path, File::RDONLY | File::NOFOLLOW) do |f|
+    f.binmode
+    f.stat.file? && f.read == body.b
+  end
+rescue SystemCallError
+  false
+end
+
+# Writes body to the first free <stem>.patch, <stem>-2.patch, ... in dir, or
+# reuses the first that is a regular file holding exactly this body. Creates
+# with O_EXCL|O_NOFOLLOW and never reads through a symlink.
+def save_patch(dir, stem, body)
   n = 1
   loop do
-    path = File.join(dir, n == 1 ? "#{safe_id}.patch" : "#{safe_id}-#{n}.patch")
-    return path if !File.exist?(path) || File.binread(path) == body.b
-
+    path = File.join(dir, n == 1 ? "#{stem}.patch" : "#{stem}-#{n}.patch")
+    begin
+      File.open(path, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o666) { |f| f.write(body) }
+      return path
+    rescue Errno::EEXIST
+      return path if same_regular_file?(path, body)
+    end
     n += 1
   end
 end
@@ -458,19 +493,19 @@ def cmd_recv(args)
     type = envelope["type"] || "message"
 
     if save_dir && type == "patch"
-      safe_id = envelope["id"].to_s.gsub(/[^A-Za-z0-9_-]/, "_")
-      safe_id = SecureRandom.uuid if safe_id.empty?
-      body = envelope["body"].to_s
-      path = patch_path(save_dir, safe_id, body)
-      File.write(path, body) unless File.exist?(path)
-      puts printable("saved patch from @#{envelope["from"]} -> #{path} (git apply #{path})") unless as_json
+      begin
+        path = save_patch(save_dir, patch_basename(envelope), envelope["body"].to_s)
+        puts one_line("saved patch from @#{envelope["from"]} -> #{path} (git apply #{path})") unless as_json
+      rescue SystemCallError => e
+        warn "telex: could not save patch [#{one_line(envelope["id"])}]: #{one_line(e.message)}"
+      end
     end
 
     if as_json
       puts envelope.to_json
     else
-      tag = type == "message" ? "" : " [#{printable(type)}]"
-      puts "── from @#{printable(envelope["from"])}#{tag} at #{printable(envelope["at"])} ──"
+      tag = type == "message" ? "" : " [#{one_line(type)}]"
+      puts "── from @#{one_line(envelope["from"])}#{tag} at #{one_line(envelope["at"])} ──"
       envelope["body"].to_s.scrub("?").each_line { |l| puts "  #{printable(l.chomp)}" }
       puts
     end
@@ -500,10 +535,9 @@ end
 def cmd_chat(_args)
   cfg = load_config
   peer = cfg["peer"]
-  puts "telex chat: talking to #{peer} as '#{cfg["name"]}'. /quit to exit."
-
   stop = false
   last_size = read_inbox_lines.size
+  puts "telex chat: talking to #{peer} as '#{cfg["name"]}'. /quit to exit."
   tailer = Thread.new do
     until stop
       sleep 1
@@ -515,7 +549,7 @@ def cmd_chat(_args)
         next unless envelope
 
         text = printable(envelope["body"].to_s.chomp).gsub("\n", " ")
-        print "\r\e[K#{printable(envelope["from"])}: #{text}\n"
+        print "\r\e[K#{one_line(envelope["from"])}: #{text}\n"
       end
       last_size = lines.size
       print "you> "

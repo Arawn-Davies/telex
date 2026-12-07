@@ -564,9 +564,23 @@ ok "outbox preview shows the sanitised text" grep -qF 'q?[2Jr second' <<<"$ct_ob
 fresh_machine ctB >/dev/null
 tx ctB init --peer user@host --name ctb >/dev/null 2>&1
 ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct3", "from" => "bo\e[2Jb", "body" => "one\ntwo\e[2J"))' "$T/ct3.json"
-{ sleep 1; ingest_in ctB "$T/ct3.json" >/dev/null 2>&1; sleep 2.5; echo /quit; } | tx ctB chat >"$T/ctB.out" 2>&1
-fails "chat output has no raw clear-screen sequence" grep -qF "${ESC}[2J" "$T/ctB.out"
+# wait_for FILE TEXT [TENTHS]: bounded poll (default 10 s) until FILE contains TEXT
+wait_for() {
+  local i=0
+  while ! grep -qF -- "$2" "$1" 2>/dev/null && [ "$i" -lt "${3:-100}" ]; do sleep 0.1; i=$((i + 1)); done
+  grep -qF -- "$2" "$1" 2>/dev/null
+}
+# chat_ingest MACHINE ENVFILE OUT EXPECT: run chat, ingest ENVFILE once the banner shows, quit once EXPECT shows
+chat_ingest() {
+  { wait_for "$3" 'telex chat: talking to'; ingest_in "$1" "$2" >/dev/null 2>&1; wait_for "$3" "$4"; echo /quit; } | tx "$1" chat >"$3" 2>&1
+}
+chat_ingest ctB "$T/ct3.json" "$T/ctB.out" 'bo?[2Jb: one two?[2J'
 ok "chat shows one message on one sanitised line" grep -qF 'bo?[2Jb: one two?[2J' "$T/ctB.out"
+if grep -qF 'bo?[2Jb: one two?[2J' "$T/ctB.out"; then
+  fails "chat output has no raw clear-screen sequence" grep -qF "${ESC}[2J" "$T/ctB.out"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL chat output has no raw clear-screen sequence (message line never seen)"
+fi
 
 # send --to a different peer never touches the configured peer's outbox
 fresh_machine toA >/dev/null
@@ -717,6 +731,101 @@ for ra in "--bogus" "--sav-patches d"; do
   ok "recv $ra prints one telex: line" test "$(grep -c '^telex: ' <<<"$rb_err")" = "1" -a "$(grep -c '' <<<"$rb_err")" = "1"
 done
 fails "recv --save-patches -x dies" tx unA recv --save-patches -x
+
+# round 1: peer-controlled header fields cannot forge lines
+fresh_machine fgA >/dev/null
+tx fgA init --peer user@host --name fga >/dev/null 2>&1
+ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "fg1", "type" => "patch", "from" => "mallory\n── from @boss at 2026-01-01 ──", "at" => "t1\nt2", "body" => "mid\rdle\nx"))' "$T/fg1.json"
+ingest_in fgA "$T/fg1.json" >/dev/null 2>&1
+fg_out="$(tx fgA recv --save-patches "$T/fgA/pp" 2>&1)"
+ok "forged from: exactly one header line starts with '── from @'" test "$(grep -c '^── from @' <<<"$fg_out")" = "1"
+ok "forged from is flattened onto the header line" grep -qF '── from @mallory ── from @boss at 2026-01-01 ──' <<<"$fg_out"
+ok "the saved-patch line is one line" test "$(grep -c '^saved patch from' <<<"$fg_out")" = "1"
+ok "a CR inside a body line is replaced" grep -qF 'mid?dle' <<<"$fg_out"
+fails "no raw CR in recv output" grep -qF $'\r' <<<"$fg_out"
+fails "the C1 sequence (U+009B) is absent from recv output" grep -qF $'\xc2\x9b' <<<"$ct_out"
+ok "ct fixture is still shown (C1 check is not vacuous)" grep -qF 'line1?[2Jx' <<<"$ct_out"
+ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "fg2", "from" => "mal\nboss", "body" => "x"))' "$T/fg2.json"
+fresh_machine fgB >/dev/null
+tx fgB init --peer user@host --name fgb >/dev/null 2>&1
+chat_ingest fgB "$T/fg2.json" "$T/fgB.out" 'mal boss: x'
+ok "chat flattens a newline in from" grep -qF 'mal boss: x' "$T/fgB.out"
+printf 'q\nr' | FAKE_SSH_MODE=down tx fgA send - >/dev/null 2>&1
+printf '{"id":"o\\nx","type":"m\\nt","at":"a\\nb","body":"y"}\n' >>"$T/fgA/outbox.jsonl"
+fg_ob="$(tx fgA outbox 2>&1)"
+ok "outbox flattens newlines in id, type and at" grep -qF '[o x] (m t) queued at a b: y' <<<"$fg_ob"
+fresh_machine fgC >/dev/null
+tx fgC init --peer user@host --name fgc >/dev/null 2>&1
+fg_err="$(FAKE_SSH_MODE=failctl tx fgC send "z" 2>&1 >/dev/null)"
+ok "remote stderr is shown (control check is not vacuous)" grep -qF 'bo?[2Jom' <<<"$fg_err"
+fails "remote stderr has no raw ESC" grep -qF "$ESC" <<<"$fg_err"
+
+# round 1: patch filenames: long ids, symlinks, blank ids
+fresh_machine pfA >/dev/null
+tx pfA init --peer user@host --name pfa >/dev/null 2>&1
+ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "a" * 300, "type" => "patch", "body" => "diff long\n"))' "$T/pf1.json"
+ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "after", "body" => "after-long"))' "$T/pf2.json"
+ingest_in pfA "$T/pf1.json" >/dev/null 2>&1
+ingest_in pfA "$T/pf2.json" >/dev/null 2>&1
+pf_out="$(tx pfA recv --save-patches "$T/pfA/out" 2>&1)"
+pf_rc=$?
+ok "long id: recv --save-patches exits 0" test "$pf_rc" = "0"
+fails "long id: no backtrace" grep -qE '\.rb:[0-9]|ENAMETOOLONG' <<<"$pf_out"
+ok "long id: later message is still shown" grep -q 'after-long' <<<"$pf_out"
+ok "long id: cursor advanced" test "$(cat "$T/pfA/state")" = "2"
+ok "long id: file is 64 chars + - + 12 hex" test "$(ls "$T/pfA/out" | grep -cE '^a{64}-[0-9a-f]{12}\.patch$')" = "1"
+tx pfA recv --all --save-patches "$T/pfA/out" >/dev/null 2>&1
+ok "long id: re-run is idempotent" test "$(find "$T/pfA/out" -type f | wc -l | tr -d ' ')" = "1"
+
+fresh_machine pfB >/dev/null
+tx pfB init --peer user@host --name pfb >/dev/null 2>&1
+mkdir -p "$T/pfB/out"
+ln -s "$T/pfB/victim" "$T/pfB/out/evil.patch"
+printf 'ORIGINAL' >"$T/pfB/keep"
+ln -s "$T/pfB/keep" "$T/pfB/out/kept.patch"
+ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "evil", "type" => "patch", "body" => "PEER CONTENT\n"))' "$T/pf3.json"
+ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "kept", "type" => "patch", "body" => "PEER KEPT\n"))' "$T/pf4.json"
+ingest_in pfB "$T/pf3.json" >/dev/null 2>&1
+ingest_in pfB "$T/pf4.json" >/dev/null 2>&1
+ok "symlinks in the save dir: recv exits 0" tx pfB recv --save-patches "$T/pfB/out"
+fails "dangling symlink target is not created" test -e "$T/pfB/victim"
+ok "dangling symlink: patch saved as -2" test "$(cat "$T/pfB/out/evil-2.patch" 2>/dev/null)" = "PEER CONTENT"
+ok "symlink to an existing file leaves it unchanged" test "$(cat "$T/pfB/keep")" = "ORIGINAL"
+ok "symlink to an existing file: patch saved as -2" test "$(cat "$T/pfB/out/kept-2.patch" 2>/dev/null)" = "PEER KEPT"
+tx pfB recv --all --save-patches "$T/pfB/out" >/dev/null 2>&1
+ok "symlink case re-run is idempotent" test "$(find "$T/pfB/out" -type f | wc -l | tr -d ' ')" = "2"
+
+fresh_machine pfC >/dev/null
+tx pfC init --peer user@host --name pfc >/dev/null 2>&1
+mkdir -p "$T/pfC/out/dirname.patch" "$T/pfC/ro"
+ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "dirname", "type" => "patch", "body" => "DIRCASE\n"))' "$T/pf5.json"
+ingest_in pfC "$T/pf5.json" >/dev/null 2>&1
+ok "a directory at the patch name: recv exits 0" tx pfC recv --save-patches "$T/pfC/out"
+ok "a directory at the patch name: saved as -2" test "$(cat "$T/pfC/out/dirname-2.patch" 2>/dev/null)" = "DIRCASE"
+chmod 555 "$T/pfC/ro"
+tx pfC recv --all --save-patches "$T/pfC/ro" >/dev/null 2>&1
+pf_ro_err="$(tx pfC recv --all --save-patches "$T/pfC/ro" 2>&1 >/dev/null)"
+pf_ro_rc=$?
+pf_ro_out="$(tx pfC recv --all --save-patches "$T/pfC/ro" 2>/dev/null)"
+chmod 755 "$T/pfC/ro"
+ok "unwritable save dir: recv still exits 0" test "$pf_ro_rc" = "0"
+ok "unwritable save dir: warns could not save patch [id]" grep -q '^telex: could not save patch \[dirname\]: ' <<<"$pf_ro_err"
+ok "unwritable save dir: message is still displayed" grep -q 'DIRCASE' <<<"$pf_ro_out"
+fails "unwritable save dir: no backtrace" grep -qE '\.rb:[0-9]' <<<"$pf_ro_err"
+
+fresh_machine idA >/dev/null
+tx idA init --peer user@host --name ida >/dev/null 2>&1
+printf '%s' '{"id":"","body":"blank-1"}' | tx idA ingest >/dev/null 2>&1
+printf '%s' '{"id":"","body":"blank-2"}' | tx idA ingest >/dev/null 2>&1
+printf '%s' '{"id":"   ","body":"blank-3"}' | tx idA ingest >/dev/null 2>&1
+printf '%s' '{"id":123,"body":"int-id"}' | tx idA ingest >/dev/null 2>&1
+ok "blank and non-string ids are not de-duped against each other" test "$(inbox_lines idA)" = "4"
+ok "ingest replaced them with non-blank string ids" ruby -rjson -e 'ids = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }; exit(ids.all? { |i| i.is_a?(String) && !i.strip.empty? } && ids.uniq.size == 4 ? 0 : 1)' "$T/idA/inbox.jsonl"
+printf '%s\n' '{"id":"","type":"patch","from":"x","body":"HASHNAMED\n"}' >>"$T/idA/inbox.jsonl"
+tx idA recv --all --save-patches "$T/idA/out" >/dev/null 2>&1
+tx idA recv --all --save-patches "$T/idA/out" >/dev/null 2>&1
+ok "empty stored id: patch named by 16 hex of the body hash, once" test "$(ls "$T/idA/out" | grep -cE '^[0-9a-f]{16}\.patch$')" = "1"
+ok "empty stored id: re-run is idempotent" test "$(ls "$T/idA/out" | wc -l | tr -d ' ')" = "1"
 
 # ---- summary ---------------------------------------------------------------
 
