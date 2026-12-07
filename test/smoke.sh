@@ -2551,7 +2551,8 @@ l_sig() { # SIG INFILE OUTFILE cmd...: run cmd in its own group; once the fake s
     lp = ENV.fetch("FAKE_LINGER_PID_FILE")
     pid = grp_spawn(*cmd, in: [inp, "r"], %i[out err] => [out, "w"])
     limit = Time.now + 15
-    sleep 0.05 until (File.read(att).include?("end ") rescue false) || Time.now > limit
+    ends = ENV.fetch("L_ENDS", "1").to_i
+    sleep 0.05 until (File.read(att).scan("end ").size >= ends rescue false) || Time.now > limit
     # the fake has exited: wait until telex has reaped it (it has no child any more), so the
     # signal cannot land before telex has learnt the exit status; telex then spends up to 10 s
     # waiting for the pipes the lingering sleep holds, and the short pause lets its waiter
@@ -2586,7 +2587,25 @@ l_sigcase() { # NAME SIG: a send whose fake ssh delivered and left a descendant 
     TELEX_HOME="$T/$n" TELEX_SSH="$ROOT/test/fake_ssh" TELEX_PGIDS="$T/.pgids" \
     run_bounded 60 "$T/$n.res" l_sig "$sig" "$T/$n.in" "$T/$n.out" "$ROOT/bin/telex" send -
 }
+l_backlog_case() { # NAME SIG KIND(send|flush|watch): OLD is queued while the peer is down, then KIND runs; the fake delivers OLD (send only: it flushes OLD before its own message) and lingers on the next call
+  local n="$1" sig="$2" kind="$3" seq=linger ends=1
+  k_machines "$n"
+  FAKE_SSH_MODE=down k_send "$n" OLD >/dev/null 2>&1
+  printf SIG-MSG >"$T/$n.in"
+  : >"$T/$n.att"
+  case "$kind" in
+    send) set -- send -; seq="deliver linger"; ends=2 ;;
+    *) set -- "$kind" ;;
+  esac
+  L_ENDS=$ends FAKE_SSH_MODE=seq FAKE_SSH_SEQ="$seq" FAKE_SSH_SEQ_DIR="$T/$n.seq" \
+    FAKE_PEER_HOME="$T/${n}P" FAKE_SSH_ATTEMPT_LOG="$T/$n.att" FAKE_LINGER_PID_FILE="$T/$n.lpid" \
+    TELEX_HOME="$T/$n" TELEX_SSH="$ROOT/test/fake_ssh" TELEX_PGIDS="$T/.pgids" \
+    run_bounded 60 "$T/$n.res" l_sig "$sig" "$T/$n.in" "$T/$n.out" "$ROOT/bin/telex" "$@"
+}
 for ks in INT TERM; do
+  (l_backlog_case "n1${ks}s" "$ks" send) &
+  (l_backlog_case "n1${ks}f" "$ks" flush) &
+  (l_backlog_case "n1${ks}w" "$ks" watch) &
   (l_sigcase "l1${ks}" "$ks") &
   (k_sigcase "k5${ks}a" "$ks" send 0) &
   (k_sigcase "k5${ks}b" "$ks" send 1) &
@@ -2639,6 +2658,25 @@ for ks in INT TERM; do
   ok "[$ks linger] a later flush has nothing to send, and the peer still has one copy" test "$(outbox_lines "$n")" = "0" -a "$(body_count "${n}P" inbox L1-MSG)" = "1"
 done
 
+# ---- N1: a signal while telex waits for the pipes of a delivered message leaves nothing delivered in the outbox, with a backlog too
+for ks in INT TERM; do
+  if [ "$ks" = INT ]; then signo=2; else signo=15; fi
+  for kv in s f w; do
+    n="n1${ks}$kv"
+    ok "[$ks n1$kv] telex was still running when it was signalled" grep -qx 'alive_at_signal=yes' "$T/$n.res"
+    ok "[$ks n1$kv] telex dies by the signal" grep -qx "status=signaled:$signo" "$T/$n.res"
+    ok "[$ks n1$kv] the outbox is empty" test "$(outbox_lines "$n")" = "0"
+    ok "[$ks n1$kv] no child of telex is left" grep -qx 'children=0' "$T/$n.res"
+    k_deliver_flush "$n"
+    ok "[$ks n1$kv] a later flush has nothing to send" test "$(outbox_lines "$n")" = "0"
+  done
+  n="n1${ks}s"
+  ok "[$ks n1s] stderr is the one line saying the message was delivered" test "$(grep -c '' "$T/$n.out")" = "1" -a "$(grep -cE '^telex: interrupted — your message was delivered \[[0-9a-f-]{36}\]$' "$T/$n.out")" = "1"
+  ok "[$ks n1s] the peer has both messages once, in order" test "$(peer_bodies "${n}P")" = "OLD,SIG-MSG"
+  ok "[$ks n1f] the peer has OLD once" test "$(peer_bodies "n1${ks}fP")" = "OLD"
+  ok "[$ks n1w] the peer has OLD once" test "$(peer_bodies "n1${ks}wP")" = "OLD"
+done
+
 # ---- L4: a signal while bin/telex loads its libraries ends the process by the signal, with no backtrace
 # (a stand-in open3.rb that signals its own process makes the timing exact)
 mkdir -p "$T/l4lib"
@@ -2657,6 +2695,75 @@ for ks in INT TERM; do
   run_bounded 20 "$T/l4$ks.res" l4_run "$ks" "$T/l4$ks.out"
   ok "[$ks during require] telex dies by the signal" grep -qx "status=signaled:$signo" "$T/l4$ks.res"
   ok "[$ks during require] nothing is printed, in particular no backtrace" test ! -s "$T/l4$ks.out"
+done
+
+# ---- N2: a signal while telex writes a temp file (inbox, outbox, cursor) leaves no .tmp file behind
+# (a stand-in library signals the process from inside fsync, or just before the rename, on a .tmp file, so the timing is exact)
+mkdir -p "$T/n2lib"
+cat >"$T/n2lib/n2hook.rb" <<'RB'
+module N2Hook
+  def self.fire(path)
+    return unless path.to_s.end_with?(".tmp") && path.to_s.include?(ENV.fetch("N2_ONLY", ""))
+    Process.kill(ENV.fetch("N2_SIG"), Process.pid)
+    sleep 2 # the signal is raised here; never reached
+  end
+end
+class File
+  def fsync
+    N2Hook.fire(path) if ENV["N2_AT"] == "fsync"
+    super
+  end
+  class << self
+    alias_method :n2_rename, :rename
+    def rename(from, to)
+      N2Hook.fire(from) if ENV["N2_AT"] == "rename"
+      n2_rename(from, to)
+    end
+  end
+end
+RB
+n2_run() { # SIG AT OUTFILE telex-args...: run bin/telex with the stand-in library; report how it ended
+  local sig="$1" at="$2" out="$3"
+  shift 3
+  N2_SIG="$sig" N2_AT="$at" ruby -Eutf-8 -e '
+    Signal.trap("INT", "SYSTEM_DEFAULT")
+    system("ruby", "-I", ARGV[0], "-rn2hook", ARGV[1], *ARGV[3..], %i[out err] => [ARGV[2], "w"], in: File::NULL)
+    st = $?
+    puts(st.signaled? ? "status=signaled:#{st.termsig}" : "status=exit:#{st.exitstatus}")' "$T/n2lib" "$ROOT/bin/telex" "$out" "$@"
+}
+n2_case() { # NAME SIG AT KIND(compact|recv|flush) [ONLY: a substring the temp file's name must contain]
+  local n="$1" sig="$2" at="$3" kind="$4" only="${5:-}" i
+  k_machines "$n"
+  for i in 1 2 3; do
+    printf '{"id":"n2-%s","from":"x","at":"t","type":"message","body":"b%s"}\n' "$i" "$i" >>"$T/$n/inbox.jsonl"
+  done
+  printf 2 >"$T/$n/state"
+  case "$kind" in
+    compact) set -- compact --keep 0 ;;
+    recv) set -- recv ;;
+    flush) FAKE_SSH_MODE=down k_send "$n" OLD >/dev/null 2>&1; set -- flush ;;
+  esac
+  N2_ONLY="$only" FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/${n}P" TELEX_HOME="$T/$n" TELEX_SSH="$ROOT/test/fake_ssh" \
+    run_bounded 60 "$T/$n.res" n2_run "$sig" "$at" "$T/$n.out" "$@"
+}
+for ks in INT TERM; do
+  (n2_case "n2${ks}a" "$ks" fsync compact) &
+  (n2_case "n2${ks}b" "$ks" fsync recv) &
+  (n2_case "n2${ks}c" "$ks" fsync flush) &
+  (n2_case "n2${ks}d" "$ks" rename recv) &
+  (n2_case "n2${ks}e" "$ks" rename compact inbox) &
+done
+wait
+for ks in INT TERM; do
+  if [ "$ks" = INT ]; then signo=2; else signo=15; fi
+  for kv in a b c d e; do
+    n="n2${ks}$kv"
+    ok "[$ks n2$kv] telex dies by the signal" grep -qx "status=signaled:$signo" "$T/$n.res"
+    ok "[$ks n2$kv] no temp file is left" test "$(find "$T/$n" -name '*.tmp' | wc -l | tr -d ' ')" = "0"
+    fails "[$ks n2$kv] no backtrace is printed" grep -qE 'bin/telex:|\.rb:[0-9]|SignalException' "$T/$n.out"
+  done
+  ok "[$ks n2a] compact left the inbox whole" test "$(inbox_lines "n2${ks}a")" = "3"
+  ok "[$ks n2c] the outbox still holds the message (it was not rewritten)" test "$(outbox_lines "n2${ks}c")" = "1"
 done
 
 # ---- K3 / K6: the hook's failure context
@@ -2753,6 +2860,9 @@ ok "README names the three endings of an interrupted send" grep -qE 'message que
 ok "SKILL.md names the three endings of an interrupted send" grep -qE 'message queued \[id\]. .*your message was delivered \[id\]. .*message not sent' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
 fails "README does not say --to is never queued without naming another target" grep -qE -- '`--to` (it is not|is never)|with `--to` it is' <(tr -s ' \n' ' ' <"$DOCS_MD")
 fails "SKILL.md does not say --to is never queued without naming another target" grep -qE -- '`--to` (it is not|is never)|with `--to` it is' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
+fails "docs do not say a plain --to is not sent (exit 127 row)" grep -qF 'say so (`send --to` says it was not sent)' <(tr -s ' \n' ' ' <"$DOCS_MD")
+fails "docs do not say a --to message not sent unless it had been delivered" grep -qF '(`message not sent`, unless it had already been delivered)' <(tr -s ' \n' ' ' <"$DOCS_MD")
+ok "docs name the delivered ending and --to another target for exit 127" grep -qF 'or say `your message was delivered [id]` if it had already gone out; `send --to <another target>` says `message not sent`' <(tr -s ' \n' ' ' <"$DOCS_MD")
 ok "README says a signal queues the message and telex dies by the signal" grep -q 'interrupted' <(tr -s ' \n' ' ' <"$DOCS_MD")
 ok "SKILL.md says a signal queues the message" grep -q 'interrupted' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
 }

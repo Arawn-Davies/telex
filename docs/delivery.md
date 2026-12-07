@@ -41,7 +41,7 @@ The envelope travels on stdin only, never in the argument list. Outcomes:
 |--------------------------------------------------|----------------------------------------------------------|
 | exit 0                                           | delivered                                                |
 | exit 255, 30 s deadline (ssh is killed), ssh not runnable | unreachable: queued in the outbox, retried later |
-| exit 127                                         | aborts with a hint to set `remote_cmd`; `send` and `chat` queue their message first and say so (`send --to` says it was not sent) |
+| exit 127                                         | aborts with a hint to set `remote_cmd`; `send` and `chat` queue their message first and say so (`message queued [id]`), or say `your message was delivered [id]` if it had already gone out; `send --to <another target>` says `message not sent` |
 | any other exit                                   | queued, with a warning showing the first line of the peer's stderr |
 
 With `send --to <other target>` nothing is ever queued: a failed delivery exits 1.

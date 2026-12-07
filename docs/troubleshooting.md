@@ -16,7 +16,7 @@
   this error is already queued (the error ends with `message queued [id]`), or
   was already delivered by this process (`your message was delivered [id]`:
   it is not queued again); with `--to <another target>` it is never queued
-  (`message not sent`, unless it had already been delivered).
+  (`message not sent`).
   Run `telex flush` after fixing it.
 - **Forced command fails but your own ssh login works**: the forced command
   has no rbenv `PATH`. Use the `PATH=$HOME/.rbenv/shims:$PATH` prefix shown
