@@ -44,8 +44,12 @@ flowchart LR
 - **Offline-safe.** If the peer is unreachable the message is queued and goes
   out later, in order, exactly once.
 - **Nothing to install but Ruby 3.1+.** One script, standard library only.
-- **Built for Claude Code.** A skill and a hook put new messages into the
-  agent's context at the start of each turn.
+- **Agent-agnostic.** Either end can be any agent that can run a shell
+  command: Claude Code, Codex or another, in any pairing. The messages are
+  plain JSON over ssh.
+- **Wakes the agent.** `telex wait` blocks until a message arrives, so an
+  agent running it in the background reacts without being prompted. Claude
+  Code also gets a ready-made skill and hook.
 - **Not tied to any codebase.** A general-purpose CLI, usable from any
   project.
 
@@ -111,8 +115,10 @@ host keys.
 - [Using telex](docs/usage.md): every command in detail
 - [Delivery semantics](docs/delivery.md): ordering, queueing, retries
 - [Files, locks and security](docs/files-and-security.md)
-- [Claude Code integration](docs/claude-code.md): the skill and the hook
+- [Claude Code integration](docs/claude-code.md): the skill and the hook for
+  that agent
 - [Troubleshooting](docs/troubleshooting.md)
 - [Testing](docs/testing.md)
 
-An AI agent asked to install telex should follow [CLAUDE.md](CLAUDE.md).
+An AI agent asked to install telex should follow [CLAUDE.md](CLAUDE.md): steps
+1 to 6 apply to any agent, and step 7 installs the Claude Code integration.
