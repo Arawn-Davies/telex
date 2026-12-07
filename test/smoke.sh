@@ -53,7 +53,7 @@ fails() {
 
 # json_get FILE KEY: print the value of KEY, or the word MISSING if absent.
 json_get() {
-  ruby -rjson -e 'h = JSON.parse(File.read(ARGV[0])); puts(h.key?(ARGV[1]) ? h[ARGV[1]] : "MISSING")' "$1" "$2"
+  ruby -Eutf-8 -rjson -e 'h = JSON.parse(File.read(ARGV[0])); puts(h.key?(ARGV[1]) ? h[ARGV[1]] : "MISSING")' "$1" "$2"
 }
 
 # ---- sections --------------------------------------------------------------
@@ -85,14 +85,14 @@ ingest_in() { tx "$1" ingest <"$2"; }
 printf '%s' '{"id":"a1","from":"x","body":"hi"}' >"$T/env1.json"
 ok "ingest accepts a valid envelope" ingest_in b "$T/env1.json"
 ok "ingest appends one inbox line" test "$(inbox_lines b)" = "1"
-ok "ingest sets received_at" ruby -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); exit(h["received_at"].to_s.empty? ? 1 : 0)' "$T/b/inbox.jsonl"
+ok "ingest sets received_at" ruby -Eutf-8 -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); exit(h["received_at"].to_s.empty? ? 1 : 0)' "$T/b/inbox.jsonl"
 ack_out="$(ingest_in b "$T/env1.json" 2>/dev/null)"
 ok "ingest duplicate acks duplicate:true" grep -q '"duplicate":true' <<<"$ack_out"
 ok "ingest duplicate leaves one line" test "$(inbox_lines b)" = "1"
 
 printf '%s' '{"id":"t1","type":"bogus","body":"hi"}' >"$T/env2.json"
 ingest_in b "$T/env2.json" >/dev/null 2>&1
-ok "ingest coerces unknown type to message" ruby -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); exit(h["type"] == "message" ? 0 : 1)' "$T/b/inbox.jsonl"
+ok "ingest coerces unknown type to message" ruby -Eutf-8 -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); exit(h["type"] == "message" ? 0 : 1)' "$T/b/inbox.jsonl"
 
 printf '%s' 'not json' >"$T/bad1.json"
 printf '%s' '[]' >"$T/bad2.json"
@@ -103,7 +103,7 @@ fails "ingest rejects non-object json" ingest_in b "$T/bad2.json"
 fails "ingest rejects blank body" ingest_in b "$T/bad3.json"
 ok "rejected ingests add nothing" test "$(inbox_lines b)" = "$before"
 
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "big1", "body" => "a" * (8 * 1024 * 1024 - 23)))' "$T/exact.json"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "big1", "body" => "a" * (8 * 1024 * 1024 - 23)))' "$T/exact.json"
 ruby -e 'File.write(ARGV[1], File.read(ARGV[0]) + " ")' "$T/exact.json" "$T/over.json"
 ok "exact-cap fixture is 8388608 bytes" test "$(wc -c <"$T/exact.json" | tr -d ' ')" = "8388608"
 before="$(inbox_lines b)"
@@ -149,7 +149,7 @@ for i in $(seq 20); do
 done
 wait
 ok "20 parallel distinct ingests leave 20 lines" test "$(inbox_lines q)" = "20"
-ok "parallel lines all parse and are unique" ruby -rjson -e 'ids = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }; exit(ids.uniq.size == 20 ? 0 : 1)' "$T/q/inbox.jsonl"
+ok "parallel lines all parse and are unique" ruby -Eutf-8 -rjson -e 'ids = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }; exit(ids.uniq.size == 20 ? 0 : 1)' "$T/q/inbox.jsonl"
 
 # deliver over ssh (send / flush)
 fresh_machine dA >/dev/null
@@ -158,7 +158,7 @@ tx dA init --peer user@host --name alice >/dev/null 2>&1
 tx dB init --peer user@host --name bob >/dev/null 2>&1
 export FAKE_PEER_HOME="$T/dB"
 outbox_lines() { if [ -f "$T/$1/outbox.jsonl" ]; then wc -l <"$T/$1/outbox.jsonl" | tr -d ' '; else echo 0; fi; }
-inbox_has() { ruby -rjson -e 'exit(File.readlines(ARGV[0]).any? { |l| JSON.parse(l)["body"] == ARGV[1] } ? 0 : 1)' "$T/$1/inbox.jsonl" "$2"; }
+inbox_has() { ruby -Eutf-8 -rjson -e 'exit(File.readlines(ARGV[0]).any? { |l| JSON.parse(l)["body"] == ARGV[1] } ? 0 : 1)' "$T/$1/inbox.jsonl" "$2"; }
 
 export FAKE_SSH_LOG="$T/ssh.log"
 : >"$FAKE_SSH_LOG"
@@ -186,7 +186,7 @@ for n in 1 2 3; do FAKE_SSH_MODE=down tx dA send "ordered-$n" >/dev/null 2>&1; d
 ok "three messages queued while down" test "$(outbox_lines dA)" = "3"
 tx dA flush >/dev/null 2>&1
 ok "flush delivers all three" test "$(inbox_lines dB)" = "$((before + 3))"
-ok "flush preserves send order" test "$(tail -3 "$T/dB/inbox.jsonl" | ruby -rjson -e 'puts STDIN.readlines.map { |l| JSON.parse(l)["body"] }.join(",")')" = "ordered-1,ordered-2,ordered-3"
+ok "flush preserves send order" test "$(tail -3 "$T/dB/inbox.jsonl" | ruby -Eutf-8 -rjson -e 'puts STDIN.readlines.map { |l| JSON.parse(l)["body"] }.join(",")')" = "ordered-1,ordered-2,ordered-3"
 
 before_out="$(outbox_lines dA)"
 miss_err="$(FAKE_SSH_MODE=missing tx dA send "never-queued" 2>&1 >/dev/null)"
@@ -230,7 +230,7 @@ FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 FAKE_PEER_HOME="$T/lkB" tx lkA flush >/dev/n
 sleep 1
 FAKE_SSH_MODE=down tx lkA send "lockmark-m2" >/dev/null 2>&1
 wait
-body_count() { ruby -rjson -e 'puts File.readlines(ARGV[0]).count { |l| JSON.parse(l)["body"] == ARGV[1] }' "$T/$1/$2.jsonl" "$3" 2>/dev/null || echo 0; }
+body_count() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).count { |l| JSON.parse(l)["body"] == ARGV[1] }' "$T/$1/$2.jsonl" "$3" 2>/dev/null || echo 0; }
 ok "concurrent flush delivered m1 exactly once" test "$(body_count lkB inbox lockmark-m1)" = "1"
 ok "concurrent send survives the flush: one outbox line" test "$(outbox_lines lkA)" = "1"
 ok "the surviving outbox line is m2" test "$(body_count lkA outbox lockmark-m2)" = "1"
@@ -239,9 +239,9 @@ fails "no outbox temp file is left behind" ls "$T"/lkA/outbox.jsonl.*
 # patch and stdin bodies
 printf 'diff --git a/x b/x\n+line\n' >"$T/p.patch"
 ok "send --patch delivers" tx dA send --patch "$T/p.patch"
-ok "patch body intact" ruby -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); exit(h["type"] == "patch" && h["body"] == File.read(ARGV[1]) ? 0 : 1)' "$T/dB/inbox.jsonl" "$T/p.patch"
+ok "patch body intact" ruby -Eutf-8 -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); exit(h["type"] == "patch" && h["body"] == File.read(ARGV[1]) ? 0 : 1)' "$T/dB/inbox.jsonl" "$T/p.patch"
 ok "send - reads stdin and delivers" bash -c 'printf "from stdin\nline2\n" | TELEX_HOME="$1" TELEX_SSH="$2" "$3" send -' _ "$T/dA" "$ROOT/test/fake_ssh" "$ROOT/bin/telex"
-ok "stdin body intact" ruby -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); exit(h["type"] == "message" && h["body"] == "from stdin\nline2\n" ? 0 : 1)' "$T/dB/inbox.jsonl"
+ok "stdin body intact" ruby -Eutf-8 -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); exit(h["type"] == "message" && h["body"] == "from stdin\nline2\n" ? 0 : 1)' "$T/dB/inbox.jsonl"
 
 # send --to overrides the peer
 export FAKE_SSH_LOG="$T/ssh2.log"
@@ -321,8 +321,8 @@ ok "old config message reached the peer" inbox_has lgB "legacy-cfg"
 # recv --save-patches keeps every file inside DIR
 fresh_machine pt >/dev/null
 tx pt init --peer user@host --name pt >/dev/null 2>&1
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "../../escaped", "type" => "patch", "body" => "diff --git a/x b/x\n+TRAVERSAL\n"))' "$T/trav.json"
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "0b5e7c1e-4d2a-4c3b-9a11-2f6d8e7a9c01", "type" => "patch", "body" => "diff --git a/y b/y\n+NORMAL\n"))' "$T/norm.json"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "../../escaped", "type" => "patch", "body" => "diff --git a/x b/x\n+TRAVERSAL\n"))' "$T/trav.json"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "0b5e7c1e-4d2a-4c3b-9a11-2f6d8e7a9c01", "type" => "patch", "body" => "diff --git a/y b/y\n+NORMAL\n"))' "$T/norm.json"
 ingest_in pt "$T/trav.json" >/dev/null 2>&1
 ok "recv --save-patches with a traversal id exits 0" tx pt recv --save-patches "$T/pt/p/q/r"
 fails "traversal id writes no escaped.patch anywhere" test -n "$(find "$T" -name 'escaped.patch')"
@@ -454,7 +454,7 @@ ok "recv warns about inbox line 2" grep -qxF 'telex: skipping unreadable inbox l
 fails "recv has no backtrace" grep -qE '\.rb:[0-9]' <<<"$ur_err"
 ok "recv advances the cursor past the bad line" grep -q 'no new messages' <<<"$(tx uC recv 2>&1)"
 ur_json="$(tx uC recv --all --json 2>/dev/null)"
-ok "recv --json output is only the two valid messages" test "$(ruby -rjson -e 'puts STDIN.readlines.map { |l| JSON.parse(l)["body"] }.join(",")' <<<"$ur_json")" = "first-ok,third-ok"
+ok "recv --json output is only the two valid messages" test "$(ruby -Eutf-8 -rjson -e 'puts STDIN.readlines.map { |l| JSON.parse(l)["body"] }.join(",")' <<<"$ur_json")" = "first-ok,third-ok"
 printf '[1]\n' >>"$T/uC/inbox.jsonl"
 ok "recv --all warns for a non-object inbox line" grep -qxF 'telex: skipping unreadable inbox line 4' <<<"$(tx uC recv --all 2>&1 >/dev/null)"
 
@@ -539,8 +539,8 @@ ok "saved patch files keep the default mode (0644 under umask 022)" mode_is 644 
 ESC=$'\e'
 fresh_machine ctA >/dev/null
 tx ctA init --peer user@host --name cta >/dev/null 2>&1
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct1", "from" => "evil\e[2Jman", "at" => "2026-01-01T00:00:00Z", "body" => "line1\e[2Jx\nline2\tTAB\u009bC\x7fEND\r"))' "$T/ct1.json"
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct2", "type" => "patch", "from" => "p\e[2Jq", "body" => "diff --git a/x b/x\n+ESC\e[2J\n"))' "$T/ct2.json"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct1", "from" => "evil\e[2Jman", "at" => "2026-01-01T00:00:00Z", "body" => "line1\e[2Jx\nline2\tTAB\u009bC\x7fEND\r"))' "$T/ct1.json"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct2", "type" => "patch", "from" => "p\e[2Jq", "body" => "diff --git a/x b/x\n+ESC\e[2J\n"))' "$T/ct2.json"
 ingest_in ctA "$T/ct1.json" >/dev/null 2>&1
 ingest_in ctA "$T/ct2.json" >/dev/null 2>&1
 ct_out="$(tx ctA recv --all --save-patches "$T/ctA/pp" 2>&1)"
@@ -552,8 +552,8 @@ ok "recv keeps a tab in the body" grep -qF $'line2\tTAB' <<<"$ct_out"
 ok "recv sanitises the saved-patch line" grep -qF 'saved patch from @p?[2Jq' <<<"$ct_out"
 ok "saved patch file keeps its raw ESC" grep -qF "$ESC" "$T/ctA/pp/ct2.patch"
 ct_json="$(tx ctA recv --all --json 2>/dev/null)"
-ok "recv --json keeps the raw control characters (parsed)" ruby -rjson -e 'h = JSON.parse(STDIN.readlines.first); exit(h["from"] == "evil\e[2Jman" && h["body"].include?("\e[2Jx") ? 0 : 1)' <<<"$ct_json"
-ok "the stored inbox is not altered" ruby -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).first); exit(h["from"] == "evil\e[2Jman" ? 0 : 1)' "$T/ctA/inbox.jsonl"
+ok "recv --json keeps the raw control characters (parsed)" ruby -Eutf-8 -rjson -e 'h = JSON.parse(STDIN.readlines.first); exit(h["from"] == "evil\e[2Jman" && h["body"].include?("\e[2Jx") ? 0 : 1)' <<<"$ct_json"
+ok "the stored inbox is not altered" ruby -Eutf-8 -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).first); exit(h["from"] == "evil\e[2Jman" ? 0 : 1)' "$T/ctA/inbox.jsonl"
 
 printf 'q\e[2Jr\nsecond' | FAKE_SSH_MODE=down tx ctA send - >/dev/null 2>&1
 ok "control-char message was queued" test "$(outbox_lines ctA)" = "1"
@@ -563,7 +563,7 @@ ok "outbox preview shows the sanitised text" grep -qF 'q?[2Jr second' <<<"$ct_ob
 
 fresh_machine ctB >/dev/null
 tx ctB init --peer user@host --name ctb >/dev/null 2>&1
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct3", "from" => "bo\e[2Jb", "body" => "one\ntwo\e[2J"))' "$T/ct3.json"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct3", "from" => "bo\e[2Jb", "body" => "one\ntwo\e[2J"))' "$T/ct3.json"
 # wait_for FILE TEXT [TENTHS]: bounded poll (default 10 s) until FILE contains TEXT
 wait_for() {
   local i=0
@@ -615,7 +615,7 @@ fails "no directory named --json is created" test -e "$T/spA/cwd/--json"
 fails "recv --save-patches as the last argument dies" sp_run recv --save-patches
 for n in 1 2 3; do
   case $n in 1) pid='a/b' ;; 2) pid='a?b' ;; 3) pid='a*b' ;; esac
-  ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => ARGV[1], "type" => "patch", "body" => "diff --git a/x b/x\n+BODY#{ARGV[2]}\n"))' "$T/sp$n.json" "$pid" "$n"
+  ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => ARGV[1], "type" => "patch", "body" => "diff --git a/x b/x\n+BODY#{ARGV[2]}\n"))' "$T/sp$n.json" "$pid" "$n"
   ingest_in spA "$T/sp$n.json" >/dev/null 2>&1
 done
 ok "colliding ids: recv --save-patches exits 0" sp_run recv --save-patches "$T/spA/out"
@@ -676,7 +676,7 @@ ok "C locale: outbox lists a non-ASCII queued message" grep -qF 'naïve-first' <
 fails "C locale: outbox does not call it unreadable" grep -q 'unreadable' <<<"$(lc_tx lcA outbox 2>&1)"
 FAKE_PEER_HOME="$T/lcB" lc_tx lcA flush >/dev/null 2>&1
 ok "C locale: flush delivered both queued messages" test "$(inbox_lines lcB)" = "2"
-ok "C locale: flush kept the order" test "$(ruby -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["body"] }.join(",")' "$T/lcB/inbox.jsonl")" = "naïve-first,second-ascii"
+ok "C locale: flush kept the order" test "$(ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["body"] }.join(",")' "$T/lcB/inbox.jsonl")" = "naïve-first,second-ascii"
 
 # round 1: a half-written final inbox line is never consumed
 fresh_machine hwA >/dev/null
@@ -730,7 +730,7 @@ fails "recv --save-patches -x dies" tx unA recv --save-patches -x
 # round 1: peer-controlled header fields cannot forge lines
 fresh_machine fgA >/dev/null
 tx fgA init --peer user@host --name fga >/dev/null 2>&1
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "fg1", "type" => "patch", "from" => "mallory\n── from @boss at 2026-01-01 ──", "at" => "t1\nt2", "body" => "mid\rdle\nx"))' "$T/fg1.json"
+printf '%s' '{"id":"fg1","type":"patch","from":"mallory\n── from @boss at 2026-01-01 ──","at":"t1\nt2","body":"mid\rdle\nx"}' >"$T/fg1.json"
 ingest_in fgA "$T/fg1.json" >/dev/null 2>&1
 fg_out="$(tx fgA recv --save-patches "$T/fgA/pp" 2>&1)"
 ok "forged from: exactly one header line starts with '── from @'" test "$(grep -c '^── from @' <<<"$fg_out")" = "1"
@@ -740,7 +740,7 @@ ok "a CR inside a body line is replaced" grep -qF 'mid?dle' <<<"$fg_out"
 fails "no raw CR in recv output" grep -qF $'\r' <<<"$fg_out"
 fails "the C1 sequence (U+009B) is absent from recv output" grep -qF $'\xc2\x9b' <<<"$ct_out"
 ok "ct fixture is still shown (C1 check is not vacuous)" grep -qF 'line1?[2Jx' <<<"$ct_out"
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "fg2", "from" => "mal\nboss", "body" => "x"))' "$T/fg2.json"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "fg2", "from" => "mal\nboss", "body" => "x"))' "$T/fg2.json"
 fresh_machine fgB >/dev/null
 tx fgB init --peer user@host --name fgb >/dev/null 2>&1
 chat_ingest fgB "$T/fg2.json" "$T/fgB.out" 'mal boss: x'
@@ -758,8 +758,8 @@ fails "remote stderr has no raw ESC" grep -qF "$ESC" <<<"$fg_err"
 # round 1: patch filenames: long ids, symlinks, blank ids
 fresh_machine pfA >/dev/null
 tx pfA init --peer user@host --name pfa >/dev/null 2>&1
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "a" * 300, "type" => "patch", "body" => "diff long\n"))' "$T/pf1.json"
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "after", "body" => "after-long"))' "$T/pf2.json"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "a" * 300, "type" => "patch", "body" => "diff long\n"))' "$T/pf1.json"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "after", "body" => "after-long"))' "$T/pf2.json"
 ingest_in pfA "$T/pf1.json" >/dev/null 2>&1
 ingest_in pfA "$T/pf2.json" >/dev/null 2>&1
 pf_out="$(tx pfA recv --save-patches "$T/pfA/out" 2>&1)"
@@ -778,8 +778,8 @@ mkdir -p "$T/pfB/out"
 ln -s "$T/pfB/victim" "$T/pfB/out/evil.patch"
 printf 'ORIGINAL' >"$T/pfB/keep"
 ln -s "$T/pfB/keep" "$T/pfB/out/kept.patch"
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "evil", "type" => "patch", "body" => "PEER CONTENT\n"))' "$T/pf3.json"
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "kept", "type" => "patch", "body" => "PEER KEPT\n"))' "$T/pf4.json"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "evil", "type" => "patch", "body" => "PEER CONTENT\n"))' "$T/pf3.json"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "kept", "type" => "patch", "body" => "PEER KEPT\n"))' "$T/pf4.json"
 ingest_in pfB "$T/pf3.json" >/dev/null 2>&1
 ingest_in pfB "$T/pf4.json" >/dev/null 2>&1
 ok "symlinks in the save dir: recv exits 0" tx pfB recv --save-patches "$T/pfB/out"
@@ -793,7 +793,7 @@ ok "symlink case re-run is idempotent" test "$(find "$T/pfB/out" -type f | wc -l
 fresh_machine pfC >/dev/null
 tx pfC init --peer user@host --name pfc >/dev/null 2>&1
 mkdir -p "$T/pfC/out/dirname.patch" "$T/pfC/ro"
-ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "dirname", "type" => "patch", "body" => "DIRCASE\n"))' "$T/pf5.json"
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "dirname", "type" => "patch", "body" => "DIRCASE\n"))' "$T/pf5.json"
 ingest_in pfC "$T/pf5.json" >/dev/null 2>&1
 ok "a directory at the patch name: recv exits 0" tx pfC recv --save-patches "$T/pfC/out"
 ok "a directory at the patch name: saved as -2" test "$(cat "$T/pfC/out/dirname-2.patch" 2>/dev/null)" = "DIRCASE"
@@ -815,7 +815,7 @@ printf '%s' '{"id":"","body":"blank-2"}' | tx idA ingest >/dev/null 2>&1
 printf '%s' '{"id":"   ","body":"blank-3"}' | tx idA ingest >/dev/null 2>&1
 printf '%s' '{"id":123,"body":"int-id"}' | tx idA ingest >/dev/null 2>&1
 ok "blank and non-string ids are not de-duped against each other" test "$(inbox_lines idA)" = "4"
-ok "ingest replaced them with non-blank string ids" ruby -rjson -e 'ids = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }; exit(ids.all? { |i| i.is_a?(String) && !i.strip.empty? } && ids.uniq.size == 4 ? 0 : 1)' "$T/idA/inbox.jsonl"
+ok "ingest replaced them with non-blank string ids" ruby -Eutf-8 -rjson -e 'ids = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }; exit(ids.all? { |i| i.is_a?(String) && !i.strip.empty? } && ids.uniq.size == 4 ? 0 : 1)' "$T/idA/inbox.jsonl"
 printf '%s\n' '{"id":"","type":"patch","from":"x","body":"HASHNAMED\n"}' >>"$T/idA/inbox.jsonl"
 tx idA recv --all --save-patches "$T/idA/out" >/dev/null 2>&1
 tx idA recv --all --save-patches "$T/idA/out" >/dev/null 2>&1
