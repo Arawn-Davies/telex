@@ -38,7 +38,7 @@ def main():
 
     result = subprocess.run(
         [telex, "recv", "--json"],
-        capture_output=True, text=True, timeout=10, env=env, check=False,
+        capture_output=True, text=True, timeout=5, env=env, check=False,
     )
     out = result.stdout.strip()
     if not out:

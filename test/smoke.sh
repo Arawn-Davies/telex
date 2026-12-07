@@ -393,6 +393,8 @@ ok "hook flags a patch with its size" grep -qE 'patch attached, [0-9]+ bytes' <<
 fails "hook does not inline the patch body" grep -q 'PATCHMARK' <<<"$hk_ptext"
 
 fails "hook and snippet have no removed or renamed terms" grep -niE 'agen[t]_?008|agen[t]-008|[t]ailscale|[i]nstant messenger|[b]earer|shared [t]oken' "$ROOT/bin/telex_hook.py" "$ROOT/claude-integration/hook-settings-snippet.json"
+ok "hook subprocess timeout is 5s, under the snippet's 10s harness timeout" grep -q 'timeout=5,' "$ROOT/bin/telex_hook.py"
+fails "hook has no 10s subprocess timeout" grep -q 'timeout=10' "$ROOT/bin/telex_hook.py"
 ok "snippet is valid JSON with telex command and status" python3 -c '
 import json,sys
 h=json.load(open(sys.argv[1]))["hooks"]["UserPromptSubmit"][0]["hooks"][0]
