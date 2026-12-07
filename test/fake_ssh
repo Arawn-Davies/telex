@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Stand-in for ssh in tests. Behaviour is driven by FAKE_SSH_MODE:
+#   deliver (default)  run the peer's ingest with our stdin, pass its exit code through
+#   down               exit 255 (connection failure)
+#   missing            exit 127 (remote command not found)
+#   fail               print "boom" to stderr, exit 1
+#   drop-after         run ingest as deliver, then exit 255 (ack lost)
+# FAKE_PEER_HOME is the peer's TELEX_HOME. Every call appends its argv, one
+# argument per line, to $FAKE_SSH_LOG if set. argv is otherwise ignored.
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TELEX_BIN="$HERE/../bin/telex"
+
+if [ -n "${FAKE_SSH_LOG:-}" ]; then
+  printf '%s\n' "$@" >>"$FAKE_SSH_LOG"
+fi
+
+case "${FAKE_SSH_MODE:-deliver}" in
+  deliver)
+    TELEX_HOME="${FAKE_PEER_HOME:-}" "$TELEX_BIN" ingest
+    exit $?
+    ;;
+  down)
+    exit 255
+    ;;
+  missing)
+    exit 127
+    ;;
+  fail)
+    echo boom >&2
+    exit 1
+    ;;
+  drop-after)
+    TELEX_HOME="${FAKE_PEER_HOME:-}" "$TELEX_BIN" ingest
+    exit 255
+    ;;
+  *)
+    echo "fake_ssh: unknown FAKE_SSH_MODE" >&2
+    exit 2
+    ;;
+esac
