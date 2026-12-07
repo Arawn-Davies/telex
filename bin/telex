@@ -398,66 +398,88 @@ def ssh_argv(cfg)
 end
 
 # Runs argv with `input` on stdin. Returns [exit_status_or_nil, stderr_string];
-# nil status means spawn failure, deadline kill, or death by signal.
+# nil status means spawn failure, deadline kill, or death by signal. Whatever
+# way this method is left (return, error, INT/TERM raised in the main thread)
+# the ssh child is terminated if it is still alive and the pipes are closed, so
+# no ssh is left behind.
 def run_ssh(argv, input)
   stdin, out, err, waiter = Open3.popen3(*argv)
   pipes = [stdin, out, err]
   threads = []
-  threads << Thread.new do
-    begin
-      stdin.write(input)
-    rescue Errno::EPIPE, IOError
-      nil
-    ensure
-      stdin.close unless stdin.closed?
+  begin
+    threads << Thread.new do
+      begin
+        stdin.write(input)
+      rescue Errno::EPIPE, IOError
+        nil
+      ensure
+        stdin.close unless stdin.closed?
+      end
     end
-  end
-  readers = [out, err].map do |io|
-    Thread.new do
-      io.read
-    rescue IOError
-      ""
+    readers = [out, err].map do |io|
+      Thread.new do
+        io.read
+      rescue IOError
+        ""
+      end
     end
-  end
-  threads.concat(readers)
-  threads.each { |t| t.report_on_exception = false }
+    threads.concat(readers)
+    threads.each { |t| t.report_on_exception = false }
 
-  unless waiter.join(SSH_DEADLINE)
-    begin
-      Process.kill("TERM", waiter.pid)
-      Process.kill("KILL", waiter.pid) unless waiter.join(2)
-    rescue Errno::ESRCH
-      nil
-    end
-    waiter.join
+    return [nil, ""] unless waiter.join(SSH_DEADLINE) # killed by the ensure below
+
+    threads.each { |t| t.join(5) }
+    status = waiter.value
+    # A process ssh left behind may hold the pipes open; never wait on EOF unbounded.
+    stderr = readers[1].join(0) ? readers[1].value.to_s : ""
+    [status.exitstatus, stderr]
+  ensure
+    stop_ssh(waiter)
     pipes.each { |io| io.close unless io.closed? }
-    threads.each { |t| t.join(2) }
-    return [nil, ""]
+    threads.each { |t| t.kill if t.alive? }
   end
-
-  threads.each { |t| t.join(5) }
-  status = waiter.value
-  # A process ssh left behind may hold the pipes open; never wait on EOF unbounded.
-  stderr = readers[1].join(0) ? readers[1].value.to_s : ""
-  pipes.each { |io| io.close unless io.closed? }
-  [status.exitstatus, stderr]
 rescue SystemCallError
   [nil, ""]
 end
 
+# Terminates the process behind WAITER if it is still running: TERM, then KILL
+# if it has not gone within 2 seconds.
+def stop_ssh(waiter)
+  return unless waiter.alive?
+
+  begin
+    Process.kill("TERM", waiter.pid)
+    Process.kill("KILL", waiter.pid) unless waiter.join(2)
+  rescue Errno::ESRCH
+    nil
+  end
+  waiter.join
+end
+
 # Raised by `deliver` when the peer cannot find the remote command (exit 127).
-# `main` turns it into a one-line error; `send` first makes sure its own message
-# is queued and says so in the error.
+# `main` turns it into a one-line error; `send` first settles its own message
+# (`settle_own`: queued, or left alone if already delivered) and says so in it.
 class RemoteCommandMissing < StandardError; end
+
+# Ids of the envelopes this process has tried to deliver, and of those that
+# ssh accepted (exit 0). What this process did is what decides, in
+# `send_in_order`, whether its own message may be queued (never once delivered)
+# and how a failure is worded.
+ATTEMPTED_IDS = {}
+DELIVERED_IDS = {}
 
 # Pipes the envelope to `ssh <peer> <remote_cmd> ingest`.
 # Returns :delivered, :unreachable (queue it) or :remote_error (queue it;
 # the first line of the remote stderr has been warned). Exit 127 raises
 # RemoteCommandMissing.
 def deliver(envelope, cfg)
+  id = envelope["id"]
+  ATTEMPTED_IDS[id] = true
   status, stderr = run_ssh(ssh_argv(cfg), envelope.to_json)
   case status
-  when 0 then :delivered
+  when 0
+    DELIVERED_IDS[id] = true
+    :delivered
   when nil, 255 then :unreachable
   when 127
     raise RemoteCommandMissing,
@@ -555,26 +577,38 @@ def flush_outbox(cfg, quiet: false)
 
   delivered_ids = []
   blocked = false
-  lines.each_with_index do |line, i|
-    envelope = outbox_entry(line)
-    if envelope.nil?
-      warn "telex: skipping unreadable outbox line #{i + 1}"
-      next
+  begin
+    lines.each_with_index do |line, i|
+      envelope = outbox_entry(line)
+      if envelope.nil?
+        warn "telex: skipping unreadable outbox line #{i + 1}"
+        next
+      end
+      if !blocked && deliver(envelope, cfg) == :delivered
+        delivered_ids << envelope["id"]
+        puts "flushed queued (#{envelope["type"]}) [#{envelope["id"]}]" unless quiet
+      else
+        blocked = true
+      end
     end
-    if !blocked && deliver(envelope, cfg) == :delivered
-      delivered_ids << envelope["id"]
-      puts "flushed queued (#{envelope["type"]}) [#{envelope["id"]}]" unless quiet
-    else
-      blocked = true
-    end
+  ensure
+    # also when the pass is cut short (exit 127, a signal): what was delivered
+    # must not stay queued
+    drop_from_outbox(delivered_ids)
   end
-  return [0, blocked] if delivered_ids.empty?
+  [delivered_ids.size, blocked]
+end
+
+# Removes the entries with these ids from the outbox, from its current contents
+# under the lock, so a message queued by another process meanwhile is kept.
+def drop_from_outbox(ids)
+  return if ids.empty?
 
   with_outbox_lock do
     current = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : []
     keep = current.reject do |l|
       e = outbox_entry(l)
-      !e.nil? && delivered_ids.include?(e["id"])
+      !e.nil? && ids.include?(e["id"])
     end
     begin
       write_atomic(OUTBOX_FILE, keep.join)
@@ -582,7 +616,6 @@ def flush_outbox(cfg, quiet: false)
       die "cannot use #{OUTBOX_FILE}: #{e.message}"
     end
   end
-  [delivered_ids.size, blocked]
 end
 
 # Called with flush.lock held. Repeats the pass while the last one delivered
@@ -640,41 +673,72 @@ end
 # is delivered directly and queued if that fails. If the lock is busy it is
 # queued and the holder (or the post-unlock loop here) delivers it. The outcome
 # is read from the outbox at the end: :delivered if the id is gone, otherwise
-# :failed (its own delivery failed), [:behind, N] (a delivery ahead of it failed)
-# or :busy (another process is flushing and will deliver it).
+# :failed (its own delivery failed), [:failed, N] (its own delivery failed and N
+# entries ahead of it are undelivered too), [:behind, N] (a delivery ahead of it
+# failed before it was tried) or :busy (another process is flushing and will
+# deliver it).
+#
+# If exit 127 or a signal ends the work, the message is settled first (see
+# `settle_own`) and the error or the interrupted line says how.
 def send_in_order(envelope, cfg)
+  id = envelope["id"]
   blocked = false
   queued = false
-  with_flush_lock do |locked|
-    if !locked
-      queue_outbox(envelope)
-      queued = true
-    elsif outbox_pending.positive?
-      queue_outbox(envelope)
-      queued = true
-      _, blocked = drain_outbox(cfg, quiet: true)
-    else
-      blocked = deliver(envelope, cfg) != :delivered
-      if blocked
+  begin
+    with_flush_lock do |locked|
+      if !locked
         queue_outbox(envelope)
         queued = true
-        # Entries queued by other processes while this attempt was in flight sit
-        # ahead of the message now, and nobody has tried them (they found the lock
-        # busy and left): drain, so that only a head that actually failed here
-        # leaves the process blocked.
-        _, blocked = drain_outbox(cfg, quiet: true) if outbox_ahead_of(envelope["id"]).to_i.positive?
+      elsif outbox_pending.positive?
+        queue_outbox(envelope)
+        queued = true
+        _, blocked = drain_outbox(cfg, quiet: true)
+      else
+        blocked = deliver(envelope, cfg) != :delivered
+        if blocked
+          queue_outbox(envelope)
+          queued = true
+          # Entries queued by other processes while this attempt was in flight sit
+          # ahead of the message now, and nobody has tried them (they found the lock
+          # busy and left): drain, so that only a head that actually failed here
+          # leaves the process blocked.
+          _, blocked = drain_outbox(cfg, quiet: true) if outbox_ahead_of(id).to_i.positive?
+        end
       end
     end
+    _, blocked = drain_after_unlock(cfg, quiet: true) unless blocked
+  rescue RemoteCommandMissing => e
+    raise RemoteCommandMissing, "#{e.message} — #{settle_own(envelope, queued)}"
+  rescue SignalException
+    warn "telex: interrupted — #{settle_own(envelope, queued)}"
+    raise
   end
-  _, blocked = drain_after_unlock(cfg, quiet: true) unless blocked
-  ahead = outbox_ahead_of(envelope["id"])
+  ahead = outbox_ahead_of(id)
   return :delivered if ahead.nil?
   return :busy unless blocked
+  return :failed unless ahead.positive?
 
-  ahead.positive? ? [:behind, ahead] : :failed
-rescue RemoteCommandMissing => e
-  queue_outbox(envelope) unless queued
-  raise RemoteCommandMissing, "#{e.message} — message queued [#{envelope["id"]}]"
+  ATTEMPTED_IDS.key?(id) ? [:failed, ahead] : [:behind, ahead]
+end
+
+# Called when the work of `send_in_order` is cut short, with flush.lock already
+# released. Makes sure the message is neither lost nor queued twice, and returns
+# the words for it. QUEUED is whether this process queued it. Delivered (by this
+# process, or, if it queued it and it is gone from the outbox, by another one):
+# it is not queued again. Otherwise it is in the outbox exactly once afterwards.
+def settle_own(envelope, queued)
+  id = envelope["id"]
+  present = !outbox_ahead_of(id).nil?
+  return "your message was delivered [#{id}]" if DELIVERED_IDS.key?(id) || (queued && !present)
+
+  queue_outbox(envelope) unless present
+  "message queued [#{id}]"
+end
+
+# The same for a message that is never queued (--to another target).
+def settle_unqueued(envelope)
+  id = envelope["id"]
+  DELIVERED_IDS.key?(id) ? "your message was delivered [#{id}]" : "message not sent"
 end
 
 # --- send -----------------------------------------------------------------
@@ -752,7 +816,10 @@ def cmd_send(args)
       begin
         deliver(envelope, peer_cfg)
       rescue RemoteCommandMissing => e
-        raise RemoteCommandMissing, "#{e.message} — message not sent"
+        raise RemoteCommandMissing, "#{e.message} — #{settle_unqueued(envelope)}"
+      rescue SignalException
+        warn "telex: interrupted — #{settle_unqueued(envelope)}"
+        raise
       end
     else
       send_in_order(envelope, peer_cfg)
@@ -767,7 +834,12 @@ def cmd_send(args)
     why =
       case result
       when :busy then "deferred (#{FLUSH_BUSY})"
-      when Array then "deferred (queued behind #{result[1]} undelivered message(s))"
+      when Array
+        if result[0] == :failed
+          "failed right now; queued behind #{result[1]} undelivered message(s)"
+        else
+          "deferred (queued behind #{result[1]} undelivered message(s))"
+        end
       else "failed right now"
       end
     warn "telex: delivery to #{peer} #{why} — queued [#{envelope["id"]}]. " \
@@ -1205,7 +1277,12 @@ def chat_session
     case result
     when :delivered then nil
     when :busy then puts "  (#{FLUSH_BUSY} — queued, will retry)"
-    when Array then puts "  (queued behind #{result[1]} undelivered message(s), will retry)"
+    when Array
+      if result[0] == :failed
+        puts "  (#{peer} delivery failed — queued behind #{result[1]} undelivered message(s), will retry)"
+      else
+        puts "  (queued behind #{result[1]} undelivered message(s), will retry)"
+      end
     else puts "  (#{peer} delivery failed — queued, will retry)"
     end
   end
@@ -1314,8 +1391,24 @@ def main
   end
 end
 
+# After INT or TERM (or any other signal Ruby raises) has unwound the stack, so
+# the ensure blocks have run: dies BY that signal, as an unhandled one would, so
+# the parent shell sees a death by signal (which also stops its loops), not an
+# ordinary exit status.
+def die_by_signal(error)
+  signo = error.signo || 2
+  name = Signal.signame(signo)
+  Signal.trap(name, "SYSTEM_DEFAULT")
+  Process.kill(name, Process.pid)
+  sleep 1 # the signal ends the process before this is over
+  exit 128 + signo
+rescue ArgumentError, SystemCallError
+  exit 128 + (signo || 2)
+end
+
 # Last resort: a system call error nobody handled is one line, not a backtrace.
-# A closed stdout (`telex recv | head -1`) is quiet; ^C is the shell's 130.
+# A closed stdout (`telex recv | head -1`) is quiet; INT and TERM end the process
+# by that signal, with no message of their own.
 begin
   main
 rescue RemoteCommandMissing => e
@@ -1324,6 +1417,6 @@ rescue Errno::EPIPE
   exit 1
 rescue SystemCallError => e
   die e.message
-rescue Interrupt
-  exit 130
+rescue SignalException => e
+  die_by_signal(e)
 end

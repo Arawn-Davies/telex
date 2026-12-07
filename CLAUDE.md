@@ -115,9 +115,11 @@ telex send "telex install check"
 ```
 
 Verify: it prints `sent (message) to <peer> ...`. On the peer, `telex recv`
-should show it. If it prints `queued` instead, ssh could not deliver (exit
-255 or timeout): recheck steps 1 and 4. If it aborts with "remote command
-not found", re-run `telex init` with the same `--peer`, `--name` and
+should show it. If it prints a `delivery to <peer> ... queued` warning instead,
+ssh could not deliver (exit 255 or timeout): recheck steps 1 and 4. If it
+aborts with "remote command not found", the cause is not ssh but the path of
+`telex` on the peer; the error also ends with `message queued [id]`, so the
+message is queued here too. Re-run `telex init` with the same `--peer`, `--name` and
 `--ssh-opt` options as before plus `--remote-cmd /full/path/to/telex` (`init`
 rewrites the whole config, so omitting them drops the `-i` key and resets
 `name`), or set `remote_cmd` in `~/.telex/config.json`. With a forced-command

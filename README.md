@@ -180,11 +180,17 @@ users in the process list (`ps`) for as long as the process runs; use
 If anything is already queued, `send` queues the new message after it and
 then flushes the outbox in order, so a new message never overtakes an older
 one. If a delivery ahead of it fails, the new message stays queued and `send`
-warns `queued behind N undelivered message(s)`. If another telex process is
+warns `deferred (queued behind N undelivered message(s))`; if its own delivery
+was tried and failed as well, the warning says `failed right now; queued behind
+N undelivered message(s)`. If another telex process is
 already flushing, the message is queued and that process delivers it (`send`
 warns that delivery was deferred, unless that process has already got it out). If the peer is
 unreachable it is queued, not dropped, and goes out on the next `send`,
-`flush`, `watch` or `chat` message. These queued and deferred warnings
+`flush`, `watch` or `chat` message. If `send` or `chat` is stopped by Ctrl-C or
+SIGTERM while it delivers, the ssh it started is stopped and the message is
+queued (`telex: interrupted — message queued [id]`; with `--to` it is not
+queued), and telex then dies by the signal, so an enclosing shell loop stops
+too. These queued and deferred warnings
 normally need no action. If the same `ingest failed (exit N)` warning keeps
 repeating, though, the message at the head of the outbox is being rejected by
 the peer and every later `send` queues behind it: see Troubleshooting.
@@ -327,8 +333,9 @@ For the hook, merge the `hooks` key of
 (append to an existing `UserPromptSubmit` array rather than replacing it).
 The hook runs `python3 "$HOME/telex/bin/telex_hook.py"`, which runs
 `telex recv --json` and adds any new messages to the turn's context. If `recv`
-itself fails, the hook adds one line with the last line of its error, so a
-broken inbox is not mistaken for no mail.
+itself fails, the hook adds one line with its error (the last `telex:` line of its stderr,
+else the first line; if it printed nothing, its exit status or the signal that
+killed it), so a broken inbox is not mistaken for no mail.
 
 ## Troubleshooting
 
@@ -345,8 +352,10 @@ broken inbox is not mistaken for no mail.
   resets `name`), or set `remote_cmd` in `~/.telex/config.json`. With a forced
   command the peer ignores the requested command, so fix the `PATH` prefix in
   the `authorized_keys` line instead. A `send` or `chat` message that hit
-  this error is already queued (the error ends with `message queued [id]`);
-  run `telex flush` after fixing it.
+  this error is already queued (the error ends with `message queued [id]`), or
+  was already delivered by this process (`your message was delivered [id]`:
+  it is not queued again); with `--to` it is never queued (`message not sent`).
+  Run `telex flush` after fixing it.
 - **Forced command fails but your own ssh login works**: the forced command
   has no rbenv `PATH`. Use the `PATH=$HOME/.rbenv/shims:$PATH` prefix shown
   in the key setup section.

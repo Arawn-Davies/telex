@@ -22,16 +22,35 @@ def find_telex():
     return fallback if os.access(fallback, os.X_OK) else None
 
 
-def report_failure(stderr):
-    """recv failed: say so, or messages would silently stop reaching the agent."""
-    # the last line is the fatal error; earlier ones may be warnings
-    lines = [l.strip() for l in (stderr or "").splitlines() if l.strip()]
+def failure_line(stderr):
+    """The one line of a failed recv's stderr worth reporting, or "".
+
+    Split on newlines only (a CR inside a line stays in it). The last line that
+    starts with "telex:" is telex's own fatal error; failing that, the first
+    non-empty line, which for a Ruby backtrace is the error and not a frame.
+    """
+    lines = [l.strip() for l in (stderr or "").split("\n") if l.strip()]
     if not lines:
-        return
-    last = re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", lines[-1])[:200]
+        return ""
+    chosen = lines[0]
+    for l in reversed(lines):
+        if l.startswith("telex:"):
+            chosen = l
+            break
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", chosen)[:200]
+
+
+def report_failure(stderr, returncode):
+    """recv failed: say so, or messages would silently stop reaching the agent."""
+    line = failure_line(stderr)
+    if not line:
+        if returncode < 0:
+            line = f"telex recv was killed by signal {-returncode}"
+        else:
+            line = f"telex recv exited with status {returncode}"
     context = (
         "telex could not check the inbox, so new messages from your collaborator "
-        f"may be waiting unseen: {last}\n\nTell the user about this."
+        f"may be waiting unseen: {line}\n\nTell the user about this."
     )
     print(json.dumps({
         "hookSpecificOutput": {
@@ -58,15 +77,16 @@ def main():
     shims = os.path.expanduser("~/.rbenv/shims")
     env["PATH"] = shims + os.pathsep + env.get("PATH", "")
 
+    # bytes, decoded here: text mode would turn a CR inside a line into a line break
     result = subprocess.run(
         [telex, "recv", "--json"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        capture_output=True,
         timeout=5, env=env, check=False,
     )
     if result.returncode != 0:
-        report_failure(result.stderr)
+        report_failure(result.stderr.decode("utf-8", "replace"), result.returncode)
         return
-    out = result.stdout.strip()
+    out = result.stdout.decode("utf-8", "replace").strip()
     if not out:
         return
 

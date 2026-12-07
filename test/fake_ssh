@@ -15,6 +15,7 @@
 # when something else has happened instead of guessing a delay.
 # FAKE_PEER_HOME is the peer's TELEX_HOME. Every call appends its argv, one
 # argument per line, to $FAKE_SSH_LOG if set. argv is otherwise ignored.
+# If FAKE_SSH_TMPDIR is set, the per-attempt temp file below is made there instead of in the system temp dir.
 # If FAKE_SSH_ATTEMPT_LOG is set, every call also appends "start <envelope id>"
 # when it begins and "end <envelope id>" when it exits, so a test can check that
 # no id is ever in flight twice at once.
@@ -27,7 +28,13 @@ if [ -n "${FAKE_SSH_LOG:-}" ]; then
 fi
 
 if [ -n "${FAKE_SSH_ATTEMPT_LOG:-}" ]; then
-  attempt_in="$(mktemp)"
+  # FAKE_SSH_TMPDIR (the suite sets it to a directory it removes) keeps the temp
+  # file of a fake that is SIGKILLed out of the system temp dir
+  if [ -n "${FAKE_SSH_TMPDIR:-}" ]; then
+    attempt_in="$(mktemp "$FAKE_SSH_TMPDIR/attempt.XXXXXX")"
+  else
+    attempt_in="$(mktemp)"
+  fi
   cat >"$attempt_in"
   attempt_id="$(sed -n 's/^{"id":"\([^"]*\)".*/\1/p' "$attempt_in" | head -1)"
   trap 'echo "end $attempt_id" >>"$FAKE_SSH_ATTEMPT_LOG"; rm -f "$attempt_in"' EXIT
@@ -106,12 +113,13 @@ case "$MODE" in
     exit $rc
     ;;
   hang)
-    [ -n "${FAKE_HANG_PID_FILE:-}" ] && echo $$ >"$FAKE_HANG_PID_FILE"
     # not exec: the EXIT trap (end line, temp file) must survive; TERM stops the
     # sleep and exits through that trap
     sleep 120 &
     hang_child=$!
     trap 'kill "$hang_child" 2>/dev/null; exit 143' TERM
+    # the pid is published last: once it is there, a TERM is handled by the trap
+    [ -n "${FAKE_HANG_PID_FILE:-}" ] && echo $$ >"$FAKE_HANG_PID_FILE"
     wait "$hang_child"
     ;;
   *)

@@ -17,6 +17,11 @@ else
   T="$(mktemp -d)"
   trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$T"' EXIT
 fi
+# the fake ssh keeps its per-attempt temp file here, so one that is left behind
+# when the fake is SIGKILLed is removed with the rest of the scratch directory
+FAKE_SSH_TMPDIR="$T/.fake_tmp"
+mkdir -p "$FAKE_SSH_TMPDIR"
+export FAKE_SSH_TMPDIR
 
 # Resolve the real ruby once and put its directory first on PATH: each of the
 # several hundred ruby invocations below would otherwise go through the rbenv
@@ -129,10 +134,14 @@ run_bounded() {
   mkdir -p "$T/.pgids"
   # job control gives the background job its own process group, so the whole
   # tree (ruby, fake ssh, sleeps) can be killed together on a timeout
-  set -m
-  "$@" >"$out" 2>&1 </dev/null &
-  pid=$!
-  set +m
+  # (bash may print "child setpgid ... Operation not permitted" when the job has
+  # already exited: harmless, and it must not reach the output)
+  {
+    set -m
+    "$@" >"$out" 2>&1 </dev/null &
+    pid=$!
+    set +m
+  } 2>/dev/null
   : >"$T/.pgids/$pid"
   while kill -0 "$pid" 2>/dev/null && [ "$i" -lt $((secs * 10)) ]; do sleep 0.1; i=$((i + 1)); done
   if kill -0 "$pid" 2>/dev/null; then
@@ -511,7 +520,7 @@ assert h["statusMessage"]=="Checking telex inbox..."
 docs_grep_rc=$?
 ok "repo has no removed or renamed terms (grep finds nothing)" test "$docs_grep_rc" = "1"
 
-docs_cmds="$(ruby -e '
+docs_cmds="$(ruby -Eutf-8 -e '
 valid = ARGV[0].scan(/^  telex (\w+)/).flatten + ["help"]
 bad = []
 ARGV[1..].each do |f|
@@ -2349,7 +2358,7 @@ j4_stub j4c "printf '{\"id\":\"z\",\"from\":\"x\",\"at\":\"t\",\"type\":\"messag
 j4_out="$(j4_hook j4c)"
 ok "[hook] non-UTF-8 stdout: the message is still surfaced" grep -q 'okbody' <<<"$(j4_ctx <<<"$j4_out")"
 j4_stub j4d "exit 1"
-ok "[hook] a failure with no stderr stays silent" test -z "$(j4_hook j4d)"
+ok "[hook] a failure with no stderr reports the exit status" grep -qF 'telex recv exited with status 1' <<<"$(j4_ctx <<<"$(j4_hook j4d)")"
 if [ "$(id -u)" != 0 ]; then
   cp_seed j4R 2 0
   printf '%s\n' garbage '{"id":"k1","from":"x","at":"t","type":"message","body":"K1"}' >"$T/j4R/inbox.jsonl"
@@ -2374,14 +2383,247 @@ ok "SKILL.md says send queues its message on exit 127" grep -q 'message queued' 
 fails "README no longer says send does not queue on exit 127" grep -q '`send` does not queue' "$ROOT/README.md"
 }
 
+part_p30() {
+k_send() { printf '%s' "$2" | tx "$1" send -; }
+k_chat() { printf '%s\n' "$2" | tx "$1" chat; }
+k_machines() { # NAME: a sender and its peer, initialised
+  fresh_machine "$1" >/dev/null
+  fresh_machine "${1}P" >/dev/null
+  tx "$1" init --peer user@host --name a >/dev/null 2>&1
+  tx "${1}P" init --peer x@y --name p >/dev/null 2>&1
+}
+k_deliver_flush() { FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/${1}P" tx "$1" flush >/dev/null 2>&1; }
+k_run() { # NAME SEQ KIND(send|chat) OLD(1|0): H sends with seq SEQ (gated); Q queues behind it during H's first attempt; the gate then opens
+  local n="$1" pid
+  k_machines "$n"
+  [ "$4" = 1 ] && FAKE_SSH_MODE=down k_send "$n" OLD >/dev/null 2>&1
+  export FAKE_PEER_HOME="$T/${n}P" FAKE_SSH_ATTEMPT_LOG="$T/$n.att"
+  : >"$T/$n.att"
+  FAKE_SSH_GATE="$T/$n.gate" FAKE_SSH_MODE=seq FAKE_SSH_SEQ="$2" FAKE_SSH_SEQ_DIR="$T/$n.seq" \
+    run_bounded 40 "$T/$n.h" "k_$3" "$n" H-MSG &
+  pid=$!
+  wait_for "$T/$n.att" start # H holds the flush lock and its first attempt is in flight
+  FAKE_SSH_MODE=deliver run_bounded 40 "$T/$n.q" k_send "$n" Q-MSG
+  : >"$T/$n.gate"
+  wait "$pid"
+  echo $? >"$T/$n.rc"
+}
+for kc in "k1a|slow missing|send|0" "k1b|slow missing|chat|0" "k1c|slow deliver missing|send|1" "k1d|slow deliver missing|chat|1" \
+  "k4a|slowdown|send|0" "k4b|slowdown|chat|0"; do
+  IFS='|' read -r kn ks kk ko <<<"$kc"
+  (k_run "$kn" "$ks" "$kk" "$ko") &
+done
+wait
+
+# ---- K1: exit 127 after this process delivered its own message does not queue it again
+for kn in k1a k1b k1c k1d; do
+  kerr="$(grep -o 'telex: remote command not found.*' "$T/$kn.h")"
+  ok "[$kn] exits 1" test "$(cat "$T/$kn.rc")" = "1"
+  ok "[$kn] says the remote command was not found" grep -q 'remote command not found' <<<"$kerr"
+  ok "[$kn] says the message was delivered, with its id" grep -qE ' — your message was delivered \[[0-9a-f-]{36}\]$' <<<"$kerr"
+  fails "[$kn] does not claim the message was queued" grep -q 'message queued' <<<"$kerr"
+  ok "[$kn] the id in the error is the id the peer holds" grep -qF "$(grep -o '\[[0-9a-f-]\{36\}\]' <<<"$kerr" | tr -d '[]')" "$T/${kn}P/inbox.jsonl"
+  ok "[$kn] the outbox holds only the message queued behind it" test "$(outbox_lines "$kn")" = "1" -a "$(body_count "$kn" outbox Q-MSG)" = "1" -a "$(body_count "$kn" outbox H-MSG)" = "0"
+  ok "[$kn] the peer has the message once" test "$(body_count "${kn}P" inbox H-MSG)" = "1"
+  k_deliver_flush "$kn"
+  ok "[$kn] a later flush leaves one of each at the peer" test "$(body_count "${kn}P" inbox H-MSG)" = "1" -a "$(body_count "${kn}P" inbox Q-MSG)" = "1"
+  ok "[$kn] and an empty outbox" test "$(outbox_lines "$kn")" = "0"
+done
+ok "[k1c] the peer has the old message first" test "$(peer_bodies k1cP | cut -d, -f1)" = "OLD"
+ok "[k1d] the peer has the old message first" test "$(peer_bodies k1dP | cut -d, -f1)" = "OLD"
+
+# ---- K4: a failed attempt of the own message is reported as a failure, even when entries ahead of it fail too
+ok "[k4a] send says its own delivery failed" grep -q 'delivery to user@host failed right now; queued behind 1 undelivered message(s) — queued \[' "$T/k4a.h"
+fails "[k4a] send does not say it was only deferred" grep -q 'deferred' "$T/k4a.h"
+ok "[k4a] send exits 0" test "$(cat "$T/k4a.rc")" = "0"
+ok "[k4a] both messages are in the outbox" test "$(outbox_lines k4a)" = "2"
+ok "[k4b] chat says its own delivery failed" grep -qF 'delivery failed — queued behind 1 undelivered message(s), will retry' "$T/k4b.h"
+fails "[k4b] chat does not say it was only deferred" grep -qF '(queued behind 1 undelivered message(s), will retry)' "$T/k4b.h"
+k_machines k4c
+FAKE_SSH_MODE=down k_send k4c OLD >/dev/null 2>&1
+FAKE_SSH_MODE=down run_bounded 20 "$T/k4c.out" k_send k4c H-MSG
+ok "[k4c] a message never attempted behind a failing head is deferred" grep -qF 'delivery to user@host deferred (queued behind 1 undelivered message(s)) — queued [' "$T/k4c.out"
+fails "[k4c] and is not called a failure" grep -qF 'failed right now' "$T/k4c.out"
+
+# ---- K7: the fake ssh keeps its temp file under FAKE_SSH_TMPDIR, even when it is SIGKILLed
+mkdir -p "$T/k7tmp"
+printf '{"id":"k7id","from":"a","at":"t","type":"message","body":"k7"}' >"$T/k7.in"
+: >"$T/k7.att"
+k7_res="$(FAKE_SSH_TMPDIR="$T/k7tmp" FAKE_SSH_ATTEMPT_LOG="$T/k7.att" FAKE_SSH_MODE=hang FAKE_HANG_PID_FILE="$T/k7.pid" ruby -Eutf-8 -e '
+  pid = spawn(ARGV[0], in: [ARGV[1], "r"], %i[out err] => File::NULL, pgroup: true)
+  limit = Time.now + 15
+  sleep 0.05 until (File.read(ARGV[2]).include?("start") rescue false) || Time.now > limit
+  Process.kill("KILL", -pid)
+  Process.wait(pid)
+  puts "killed"' "$ROOT/test/fake_ssh" "$T/k7.in" "$T/k7.att")"
+ok "[fake ssh] the SIGKILL test killed the fake" test "$k7_res" = "killed"
+ok "[fake ssh] the killed fake's temp file is under FAKE_SSH_TMPDIR" test "$(ls "$T/k7tmp" | wc -l | tr -d ' ')" = "1"
+
+# ---- K2 / K5: INT and TERM during a delivery
+k_sig() { # SIG INFILE OUTFILE cmd...: run cmd in its own group, signal it once its fake ssh is hanging, report how it ended
+  ruby -Eutf-8 -e '
+    sig, inp, out, *cmd = ARGV
+    # a job started with & by a non-job-control shell ignores INT, and the ignore
+    # is inherited by everything it starts: undo it for the command under test
+    Signal.trap("INT", "SYSTEM_DEFAULT")
+    att = ENV.fetch("FAKE_SSH_ATTEMPT_LOG")
+    hp = ENV.fetch("FAKE_HANG_PID_FILE")
+    File.write(hp, "")
+    pid = spawn(*cmd, in: [inp, "r"], %i[out err] => [out, "w"], pgroup: true)
+    limit = Time.now + 15
+    sleep 0.05 until (File.size?(hp) && File.read(att).include?("start")) || Time.now > limit
+    Process.kill(sig, pid)
+    limit = Time.now + 15
+    res = nil
+    until res || Time.now > limit
+      res = Process.waitpid2(pid, Process::WNOHANG)
+      sleep 0.05 unless res
+    end
+    if res
+      st = res[1]
+      puts(st.signaled? ? "status=signaled:#{st.termsig}" : "status=exit:#{st.exitstatus}")
+    else
+      puts "status=timeout"
+    end
+    ssh = File.read(hp).to_i
+    gone = begin
+      Process.kill(0, ssh)
+      false
+    rescue Errno::ESRCH
+      true
+    end
+    puts "ssh_gone=#{gone ? "yes" : "no"}"
+    Process.kill("TERM", ssh) unless gone || ssh <= 1
+    begin
+      Process.kill("KILL", -pid)
+    rescue SystemCallError
+      nil
+    end' "$@"
+}
+k_sigcase() { # NAME SIG KIND(send|flush|watch) OLD(1|0)
+  local n="$1" sig="$2" kind="$3"
+  k_machines "$n"
+  [ "$4" = 1 ] && FAKE_SSH_MODE=down k_send "$n" OLD >/dev/null 2>&1
+  printf SIG-MSG >"$T/$n.in"
+  : >"$T/$n.att"
+  case "$kind" in
+    send) set -- send - ;;
+    *) set -- "$kind" ;;
+  esac
+  FAKE_SSH_MODE=hang FAKE_PEER_HOME="$T/${n}P" FAKE_SSH_ATTEMPT_LOG="$T/$n.att" FAKE_HANG_PID_FILE="$T/$n.hpid" \
+    TELEX_HOME="$T/$n" TELEX_SSH="$ROOT/test/fake_ssh" \
+    run_bounded 60 "$T/$n.res" k_sig "$sig" "$T/$n.in" "$T/$n.out" "$ROOT/bin/telex" "$@"
+}
+for ks in INT TERM; do
+  (k_sigcase "k5${ks}a" "$ks" send 0) &
+  (k_sigcase "k5${ks}b" "$ks" send 1) &
+  (k_sigcase "k5${ks}c" "$ks" flush 1) &
+  (k_sigcase "k5${ks}d" "$ks" watch 1) &
+done
+wait
+for ks in INT TERM; do
+  if [ "$ks" = INT ]; then signo=2; else signo=15; fi
+  for kv in a b c d; do
+    n="k5${ks}$kv"
+    ok "[$ks $kv] telex dies by the signal, not by a normal exit" grep -qx "status=signaled:$signo" "$T/$n.res"
+    ok "[$ks $kv] the fake ssh is gone" grep -qx 'ssh_gone=yes' "$T/$n.res"
+    fails "[$ks $kv] no backtrace is printed" grep -qE 'bin/telex:|\.rb:[0-9]|Interrupt|SignalException' "$T/$n.out"
+  done
+  for kv in a b; do
+    n="k5${ks}$kv"
+    ok "[$ks $kv] stderr is the one interrupted line naming the queued id" test "$(grep -c '' "$T/$n.out")" = "1" -a "$(grep -cE '^telex: interrupted — message queued \[[0-9a-f-]{36}\]$' "$T/$n.out")" = "1"
+    ok "[$ks $kv] the message is in the outbox exactly once" test "$(body_count "$n" outbox SIG-MSG)" = "1"
+  done
+  ok "[$ks a] it is the only thing in the outbox" test "$(outbox_lines "k5${ks}a")" = "1"
+  ok "[$ks b] the older message is still in the outbox, once" test "$(outbox_lines "k5${ks}b")" = "2" -a "$(body_count "k5${ks}b" outbox OLD)" = "1"
+  for kv in c d; do
+    n="k5${ks}$kv"
+    ok "[$ks $kv] the outbox is intact" test "$(outbox_lines "$n")" = "1" -a "$(body_count "$n" outbox OLD)" = "1"
+  done
+  for kv in a b c d; do
+    n="k5${ks}$kv"
+    k_deliver_flush "$n"
+    ok "[$ks $kv] a later flush empties the outbox (the locks are free)" test "$(outbox_lines "$n")" = "0"
+  done
+  ok "[$ks a] the later flush delivers the message once" test "$(body_count "k5${ks}aP" inbox SIG-MSG)" = "1"
+  ok "[$ks b] the later flush delivers both, in order" test "$(peer_bodies "k5${ks}bP")" = "OLD,SIG-MSG"
+  ok "[$ks c] the later flush delivers the older message once" test "$(body_count "k5${ks}cP" inbox OLD)" = "1"
+  ok "[$ks d] the later flush delivers the older message once" test "$(body_count "k5${ks}dP" inbox OLD)" = "1"
+done
+
+# ---- K3 / K6: the hook's failure context
+k_stub() { # NAME: a `telex` on its own PATH directory (script on stdin), and a config for it
+  mkdir -p "$T/$1/bin" "$T/$1/home"
+  printf '{}' >"$T/$1/home/config.json"
+  cat >"$T/$1/bin/telex"
+  chmod +x "$T/$1/bin/telex"
+}
+k_hook() { echo '{}' | TELEX_HOME="$T/$1/home" PATH="$T/$1/bin:$PATH" python3 "$ROOT/bin/telex_hook.py"; }
+k_ctx() { python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"])' 2>/dev/null; }
+k_stub k3a <<'EOF'
+#!/bin/sh
+printf 'bin/telex:12:in a: undefined method fetch for nil (NoMethodError)\n\tfrom bin/telex:20:in b\n\tfrom bin/telex:30:in main\n' >&2
+exit 1
+EOF
+k3_ctx="$(k_ctx <<<"$(k_hook k3a)")"
+ok "[hook] a backtrace: the context carries the first line (the error)" grep -q 'undefined method fetch' <<<"$k3_ctx"
+fails "[hook] a backtrace: the context does not carry a frame" grep -q 'from bin/telex' <<<"$k3_ctx"
+k_stub k3b <<'EOF'
+#!/bin/sh
+printf 'telex: cannot use /x/state: boo\rm\n' >&2
+exit 1
+EOF
+ok "[hook] a CR inside a line does not split it" grep -qF 'cannot use /x/state: boo?m' <<<"$(k_ctx <<<"$(k_hook k3b)")"
+k_stub k3c <<'EOF'
+#!/bin/sh
+printf 'telex: skipping unreadable inbox line 1\ntelex: cannot use /x/state: boom\nsome trailing note\n' >&2
+exit 1
+EOF
+k3_ctx="$(k_ctx <<<"$(k_hook k3c)")"
+ok "[hook] a warning, a telex: fatal and a trailing note: the fatal is reported" grep -qF 'cannot use /x/state: boom' <<<"$k3_ctx"
+fails "[hook] the warning and the trailing note are not" grep -qE 'skipping unreadable|trailing note' <<<"$k3_ctx"
+k_stub k3d <<'EOF'
+#!/bin/sh
+printf '\nfirst plain line\nsecond plain line\n' >&2
+exit 1
+EOF
+k3_ctx="$(k_ctx <<<"$(k_hook k3d)")"
+ok "[hook] no telex: line: the first non-empty line is reported" grep -qF 'first plain line' <<<"$k3_ctx"
+fails "[hook] no telex: line: the later lines are not" grep -qF 'second plain line' <<<"$k3_ctx"
+k_stub k3e <<'EOF'
+#!/bin/sh
+printf 'telex: %0300d\n' 0 >&2
+exit 1
+EOF
+ok "[hook] a long line is cut to 200 characters" test "$(k_ctx <<<"$(k_hook k3e)" | grep -o 'unseen: .*' | sed 's/^unseen: //' | tr -d '\n' | wc -c | tr -d ' ')" = "200"
+k_stub k6a <<'EOF'
+#!/bin/sh
+kill -9 $$
+EOF
+ok "[hook] killed by a signal with no stderr: the context says so" grep -qF 'telex recv was killed by signal 9' <<<"$(k_ctx <<<"$(k_hook k6a)")"
+k_stub k6b <<'EOF'
+#!/bin/sh
+exec sleep 8
+EOF
+ok "[hook] a timeout stays silent" test -z "$(k_hook k6b)"
+fresh_machine k6c >/dev/null
+ok "[hook] not initialised stays silent" test -z "$(echo '{}' | TELEX_HOME="$T/k6c" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py")"
+
+# ---- K8: the docs
+ok "CLAUDE.md tells a queued result from a remote-command-not-found abort" grep -q 'also ends with `message queued' <(tr -s ' \n' ' ' <"$ROOT/CLAUDE.md")
+ok "README says a failed own attempt is reported as a failure" grep -q 'your message was delivered' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "README says a signal queues the message and telex dies by the signal" grep -q 'interrupted' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "SKILL.md says a signal queues the message" grep -q 'interrupted' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30"
 # parts that take longest start first
-SLOW_FIRST="p21 p02 p24 p17 p22 p15 p19 p28 p29 p25 p26 p27 p13 p10"
+SLOW_FIRST="p21 p02 p24 p17 p22 p15 p19 p28 p29 p30 p25 p26 p27 p13 p10"
 
 if [ -n "$PART" ]; then
   "part_$PART"
