@@ -1094,7 +1094,7 @@ ok "send - after -- still means stdin" bash -c 'printf "stdin-after-dashdash" | 
 ok "send -- - read stdin" inbox_has xoB "stdin-after-dashdash"
 ok "send - (no --) still means stdin" bash -c 'printf "plain-stdin" | TELEX_HOME="$1" TELEX_SSH="$2" "$3" send -' _ "$T/xoA" "$ROOT/test/fake_ssh" "$ROOT/bin/telex"
 ok "send - read stdin" inbox_has xoB "plain-stdin"
-ok "init -- ends options" tx xoC init --peer d@e -- ignored
+ok "init -- ends options" tx xoC init --peer d@e --
 unset FAKE_PEER_HOME
 
 # -h / --help on every subcommand: usage, exit 0, nothing else happens
@@ -1111,7 +1111,7 @@ for hc in init send recv flush outbox watch chat ingest; do
 done
 ok "help on an uninitialised machine wrote nothing" test -z "$(ls "$T/hpA")"
 ok "send --help is not optparse's banner" grep -q '^Usage:' <<<"$(tx hpA send --help 2>&1)"
-ok "send --help after other valid options still prints usage" test "$(tx hpA send --type prompt --help 2>&1)" = "$hp_usage"
+ok "send --help after other options is an invalid option (help is the first argument only)" grep -q '^telex: invalid option: --help' <<<"$(tx hpA send --type prompt --help 2>&1)"
 ok "send -- --help sends --help as text" env FAKE_PEER_HOME="$T/xoB" TELEX_HOME="$T/xoA" TELEX_SSH="$ROOT/test/fake_ssh" "$ROOT/bin/telex" send -- --help
 ok "send -- --help delivered the text" inbox_has xoB "--help"
 ok "recv -- --help takes no arguments" grep -qxF 'telex: recv takes no arguments (got: --help)' <<<"$(tx xoA recv -- --help 2>&1)"
@@ -1751,12 +1751,96 @@ wait 2>/dev/null
 ok "the stalled recv --all ended once its reader was gone" test "$rp_i" -lt 50
 }
 
+part_p23() {
+# ---- F7: lock and state-file failures are one telex: line, not a backtrace
+one_err() { # FILE: exactly one line, "telex: cannot use <path>...", no backtrace
+  [ "$(grep -c '' "$1")" = "1" ] && grep -q "^telex: cannot use $2" "$1" && ! grep -qE 'bin/telex:|\.rb:[0-9]|Errno::' "$1"
+}
+fresh_machine lfA >/dev/null
+tx lfA init --peer user@host --name lfa >/dev/null 2>&1
+mkdir "$T/lfA/flush.lock"
+for lc in "send hi" "flush" "watch"; do
+  # shellcheck disable=SC2086
+  tx lfA $lc >"$T/lf.out" 2>"$T/lf.err" </dev/null
+  lf_rc=$?
+  ok "'$lc' with a directory at flush.lock exits 1" test "$lf_rc" = "1"
+  ok "'$lc' with a directory at flush.lock is one 'cannot use' line" one_err "$T/lf.err" "$T/lfA/flush.lock"
+done
+printf 'chat-line\n' | tx lfA chat >"$T/lf.out" 2>"$T/lf.err"
+ok "chat with a directory at flush.lock is one 'cannot use' line on stderr" one_err "$T/lf.err" "$T/lfA/flush.lock"
+fresh_machine lfB >/dev/null
+tx lfB init --peer user@host --name lfb >/dev/null 2>&1
+mkdir "$T/lfB/state.lock"
+for lc in "recv" "compact" "watch"; do
+  tx lfB $lc >"$T/lf.out" 2>"$T/lf.err" </dev/null
+  lf_rc=$?
+  ok "'$lc' with a directory at state.lock exits 1" test "$lf_rc" = "1"
+  ok "'$lc' with a directory at state.lock is one 'cannot use' line" one_err "$T/lf.err" "$T/lfB/state.lock"
+done
+ok "recv --all does not need state.lock" tx lfB recv --all
+fresh_machine lfC >/dev/null
+tx lfC init --peer user@host --name lfc >/dev/null 2>&1
+mkdir "$T/lfC/outbox.lock"
+FAKE_SSH_MODE=down tx lfC send hi >"$T/lf.out" 2>"$T/lf.err" </dev/null
+lf_rc=$?
+ok "send with a directory at outbox.lock exits 1" test "$lf_rc" = "1"
+ok "send with a directory at outbox.lock is one 'cannot use' line" one_err "$T/lf.err" "$T/lfC/outbox.lock"
+tx lfC flush >"$T/lf.out" 2>"$T/lf.err" </dev/null
+ok "flush with a directory at outbox.lock is one 'cannot use' line" one_err "$T/lf.err" "$T/lfC/outbox.lock"
+fresh_machine lfD >/dev/null
+tx lfD init --peer user@host --name lfd >/dev/null 2>&1
+rm -f "$T/lfD/state"
+mkdir "$T/lfD/state"
+tx lfD recv >"$T/lf.out" 2>"$T/lf.err" </dev/null
+lf_rc=$?
+ok "recv with a directory at state exits 1" test "$lf_rc" = "1"
+ok "recv with a directory at state is one 'cannot use' line" one_err "$T/lf.err" "$T/lfD/state"
+
+# ---- F8: send -h / --help is help only as the first argument
+fresh_machine hfA >/dev/null
+fresh_machine hfB >/dev/null
+tx hfA init --peer user@host --name hfa >/dev/null 2>&1
+tx hfB init --peer user@host --name hfb >/dev/null 2>&1
+export FAKE_PEER_HOME="$T/hfB"
+hf_usage="$(tx hfA help 2>&1)"
+for hf in -h --help; do
+  ok "send $hf prints the usage" test "$(tx hfA send "$hf" 2>&1)" = "$hf_usage"
+  ok "send $hf exits 0" tx hfA send "$hf"
+done
+for hf_args in "review the -h flag" "some text --help" "--type prompt --help" "hello -h"; do
+  # shellcheck disable=SC2086
+  hf_err="$(tx hfA send $hf_args 2>&1 >"$T/hf.out" </dev/null)"
+  hf_rc=$?
+  ok "send $hf_args exits 1" test "$hf_rc" = "1"
+  ok "send $hf_args is one invalid-option line that mentions --" test "$(grep -c '' <<<"$hf_err")" = "1" -a "$(grep -c '^telex: invalid option: -.*--' <<<"$hf_err")" = "1"
+  fails "send $hf_args does not print the usage" test -s "$T/hf.out"
+done
+ok "nothing was sent or queued by those" test "$(inbox_lines hfB)" = "0" -a "$(outbox_lines hfA)" = "0"
+ok "send -- review the -h flag sends the text" tx hfA send -- review the -h flag
+ok "send -- ... delivered it" inbox_has hfB "review the -h flag"
+ok "recv --all -h still prints the usage" test "$(tx hfA recv --all -h 2>&1)" = "$hf_usage"
+ok "flush -h still prints the usage" test "$(tx hfA flush -h 2>&1)" = "$hf_usage"
+ok "init --peer x -h still prints the usage" test "$(tx hfA init --peer x@y -h 2>&1)" = "$hf_usage"
+unset FAKE_PEER_HOME
+
+# ---- F9: init takes no positional arguments
+fresh_machine ipA >/dev/null
+ip_err="$(tx ipA init --peer user@host extra 2>&1 >/dev/null)"
+ip_rc=$?
+ok "init with a positional argument exits 1" test "$ip_rc" = "1"
+ok "init names the stray argument on one line" test "$ip_err" = "telex: init takes no arguments (got: extra)"
+fails "init with a positional argument writes no config" test -e "$T/ipA/config.json"
+ok "init lists every stray argument" test "$(tx ipA init --peer user@host a b 2>&1)" = "telex: init takes no arguments (got: a b)"
+ok "init still works without them" tx ipA init --peer user@host --name ipa
+ok "init rejects arguments after -- as well" test "$(tx ipA init --peer user@host -- extra 2>&1)" = "telex: init takes no arguments (got: extra)"
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23"
 # parts that take longest start first
 SLOW_FIRST="p22 p21 p02 p17 p18 p19 p15 p13 p10"
 

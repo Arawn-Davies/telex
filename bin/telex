@@ -105,13 +105,15 @@ end
 # exact matching and still handle a bare "--" or "--opt=value", and its default
 # matching accepts abbreviations, so telex does its own: options match exactly,
 # "--opt value" and "--opt=value" both work, a bare "--" ends the options, and
-# -h / --help print the usage and exit 0 (before anything else is touched).
+# -h / --help print the usage and exit 0 (before anything else is touched),
+# anywhere among the arguments unless help_anywhere is false: then they are
+# an invalid option, because the caller takes free text that may contain them.
 #
 # spec maps an option name to :flag, :value (takes the next argument whatever it
 # looks like) or :dir_value (takes the next argument only if it does not start
 # with "-"; the value is nil otherwise). Returns [[[name, value], ...], rest]:
 # the options in the order given, then the positional arguments.
-def parse_args(args, spec)
+def parse_args(args, spec, help_anywhere = true)
   pairs = []
   rest = []
   i = 0
@@ -122,6 +124,8 @@ def parse_args(args, spec)
       rest.concat(args[i..])
       break
     elsif a == "-h" || a == "--help"
+      die "invalid option: #{a} (put -- before text that starts with a dash)" unless help_anywhere
+
       puts USAGE
       exit 0
     elsif a.start_with?("--")
@@ -168,7 +172,8 @@ end
 
 def cmd_init(args)
   opts = { name: default_name, remote_cmd: "telex", ssh_opts: [] }
-  pairs, = parse_args(args, "--peer" => :value, "--name" => :value, "--remote-cmd" => :value, "--ssh-opt" => :value)
+  pairs, rest = parse_args(args, "--peer" => :value, "--name" => :value, "--remote-cmd" => :value, "--ssh-opt" => :value)
+  die "init takes no arguments (got: #{rest.join(" ")})" unless rest.empty?
   pairs.each do |name, v|
     case name
     when "--peer" then opts[:peer] = v.strip
@@ -370,14 +375,25 @@ end
 
 OUTBOX_LOCK = File.join(CONFIG_DIR, "outbox.lock")
 
+# Opens (creating, 0600) a lock file and takes the lock. Any failure is a
+# one-line `telex:` error naming the file, not a backtrace. Returns
+# [file, whether the lock was obtained]; the caller closes the file.
+def open_lock(path, flags)
+  ensure_config_dir
+  lock = File.open(path, File::RDWR | File::CREAT, 0o600)
+  [lock, lock.flock(flags) ? true : false]
+rescue SystemCallError => e
+  lock&.close
+  die "cannot use #{path}: #{e.message}"
+end
+
 # Runs the block holding an exclusive lock on outbox.lock. Never call this
 # around an ssh attempt: the lock only guards short reads and writes.
 def with_outbox_lock
-  ensure_config_dir
-  File.open(OUTBOX_LOCK, File::RDWR | File::CREAT, 0o600) do |lock|
-    lock.flock(File::LOCK_EX)
-    yield
-  end
+  lock, = open_lock(OUTBOX_LOCK, File::LOCK_EX)
+  yield
+ensure
+  lock&.close
 end
 
 FLUSH_LOCK = File.join(CONFIG_DIR, "flush.lock")
@@ -389,10 +405,10 @@ FLUSH_BUSY = "another telex process is flushing the outbox"
 # held for the whole block, ssh calls included; it is a different lock from
 # outbox.lock, which still must never be held around ssh.
 def with_flush_lock
-  ensure_config_dir
-  File.open(FLUSH_LOCK, File::RDWR | File::CREAT, 0o600) do |lock|
-    yield(lock.flock(File::LOCK_EX | File::LOCK_NB) ? true : false)
-  end
+  lock, got = open_lock(FLUSH_LOCK, File::LOCK_EX | File::LOCK_NB)
+  yield(got)
+ensure
+  lock&.close
 end
 
 STATE_LOCK = File.join(CONFIG_DIR, "state.lock")
@@ -402,11 +418,10 @@ STATE_LOCK = File.join(CONFIG_DIR, "state.lock")
 # one hold. Lock order is always state.lock first, then the inbox lock, never
 # the other way round.
 def with_state_lock
-  ensure_config_dir
-  File.open(STATE_LOCK, File::RDWR | File::CREAT, 0o600) do |lock|
-    lock.flock(File::LOCK_EX)
-    yield
-  end
+  lock, = open_lock(STATE_LOCK, File::LOCK_EX)
+  yield
+ensure
+  lock&.close
 end
 
 def queue_outbox(envelope)
@@ -503,7 +518,14 @@ def cmd_send(args)
   type = "message"
   patch_file = nil
   use_diff = false
-  pairs, args = parse_args(args, "--to" => :value, "--type" => :value, "--patch" => :value, "--diff" => :flag)
+  # -h / --help is help only as the first argument: later on it may be part of
+  # the message text (`telex send review the -h flag`), which needs a `--`.
+  if args.first == "-h" || args.first == "--help"
+    puts USAGE
+    exit 0
+  end
+  pairs, args = parse_args(args, { "--to" => :value, "--type" => :value, "--patch" => :value, "--diff" => :flag },
+                           false)
   pairs.each do |name, v|
     case name
     when "--to" then to_given = v.strip
