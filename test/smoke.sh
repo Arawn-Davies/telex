@@ -318,6 +318,23 @@ ok "old config send exits 0" test "$legacy_rc" = "0"
 ok "old config send prints nothing on stderr" test -z "$legacy_err"
 ok "old config message reached the peer" inbox_has lgB "legacy-cfg"
 
+# recv --save-patches keeps every file inside DIR
+fresh_machine pt >/dev/null
+tx pt init --peer user@host --name pt >/dev/null 2>&1
+ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "../../escaped", "type" => "patch", "body" => "diff --git a/x b/x\n+TRAVERSAL\n"))' "$T/trav.json"
+ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "0b5e7c1e-4d2a-4c3b-9a11-2f6d8e7a9c01", "type" => "patch", "body" => "diff --git a/y b/y\n+NORMAL\n"))' "$T/norm.json"
+ingest_in pt "$T/trav.json" >/dev/null 2>&1
+ok "recv --save-patches with a traversal id exits 0" tx pt recv --save-patches "$T/pt/p/q/r"
+fails "traversal id writes no escaped.patch anywhere" test -n "$(find "$T" -name 'escaped.patch')"
+fails "traversal id writes nothing in the parent dir" test -e "$T/pt/p/q/escaped.patch"
+fails "traversal id writes nothing two levels up" test -e "$T/pt/p/escaped.patch"
+ok "exactly one patch file lands inside DIR" test "$(find "$T/pt/p/q/r" -maxdepth 1 -name '*.patch' | wc -l | tr -d ' ')" = "1"
+ok "nothing else is written under p" test "$(find "$T/pt/p" -type f | wc -l | tr -d ' ')" = "1"
+ok "saved patch has the patch body" test "$(cat "$T/pt/p/q/r/"*.patch 2>/dev/null)" = "$(printf 'diff --git a/x b/x\n+TRAVERSAL')"
+ingest_in pt "$T/norm.json" >/dev/null 2>&1
+tx pt recv --save-patches "$T/pt/p/q/r" >/dev/null 2>&1
+ok "a normal uuid id still produces <id>.patch" test -f "$T/pt/p/q/r/0b5e7c1e-4d2a-4c3b-9a11-2f6d8e7a9c01.patch"
+
 # hook and settings snippet
 hk() { local name="$1"; shift; echo '{}' | TELEX_HOME="$T/$name" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py" "$@"; }
 hk_ctx() { python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"])'; }

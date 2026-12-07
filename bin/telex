@@ -370,7 +370,9 @@ def cmd_recv(args)
     type = envelope["type"] || "message"
 
     if save_dir && type == "patch"
-      path = File.join(save_dir, "#{envelope["id"] || Time.now.to_i}.patch")
+      safe_id = envelope["id"].to_s.gsub(/[^A-Za-z0-9_-]/, "_")
+      safe_id = SecureRandom.uuid if safe_id.empty?
+      path = File.join(save_dir, "#{safe_id}.patch")
       File.write(path, envelope["body"].to_s)
       puts "saved patch from @#{envelope["from"]} -> #{path} (git apply #{path})" unless as_json
     end

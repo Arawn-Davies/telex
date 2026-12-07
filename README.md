@@ -183,6 +183,7 @@ telex recv                          # only messages since you last checked
 telex recv --all                    # replay everything
 telex recv --json                   # one JSON object per message
 telex recv --save-patches DIR       # also write patch messages to DIR/<id>.patch
+                                    # (other characters in the id become _)
 ```
 
 **Automatic pickup while working.** `telex watch` is one poll pass: it
