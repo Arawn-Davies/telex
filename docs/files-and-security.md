@@ -25,7 +25,7 @@ flowchart LR
     subgraph Sending["send, chat, flush, watch"]
         FL["flush.lock"] --> OL["outbox.lock"]
     end
-    subgraph Reading["recv, compact"]
+    subgraph Reading["recv, compact, and watch after its flush"]
         SL["state.lock"] --> IL["inbox.jsonl<br/>shared for recv, exclusive for compact"]
     end
     subgraph Receiving["ingest"]
@@ -33,7 +33,10 @@ flowchart LR
     end
 ```
 
-`recv --all` takes no `state.lock`.
+`recv --all` takes no `state.lock`. `watch` flushes first, releases
+`flush.lock`, and only then reads the inbox as `recv` does (`state.lock`, then
+the shared inbox lock). `chat` reads the inbox under the shared inbox lock with
+no `state.lock`, and sends as `send` does.
 
 ## Security model
 

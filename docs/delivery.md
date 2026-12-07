@@ -1,5 +1,9 @@
 # Delivery semantics
 
+`telex send` pipes a JSON envelope into `ssh <peer> telex ingest`; the peer's
+`ingest` appends it to a local inbox file, and `recv` and `watch` read that
+file.
+
 Each message gets a unique id. Delivery is at-least-once and ordered (an unreadable outbox line is skipped
 with a warning and stays in the file), and
 `ingest` de-dupes by id under an exclusive lock, so a retry after a lost
@@ -55,7 +59,7 @@ How `send` and `chat` place a new message for the configured peer:
 ```mermaid
 flowchart TD
     A["New message"] --> B{"Is another process<br/>flushing the outbox?"}
-    B -->|yes| Q["Queue it. The flushing process delivers it,<br/>or this one does once the lock is free"]
+    B -->|yes| Q["Queue it. The flushing process delivers it.<br/>This one tries the lock once more, without waiting,<br/>after that process lets go"]
     B -->|no| C{"Anything readable<br/>already queued?"}
     C -->|yes| D["Queue it behind them,<br/>then deliver the outbox in order"]
     C -->|no| E["Deliver it directly over ssh"]
@@ -63,7 +67,8 @@ flowchart TD
     E -->|fails| F["Queue it, then deliver anything<br/>other processes queued ahead of it"]
     D -->|every delivery succeeds| OK
     D -->|one fails| W["Stop there. That message and everything<br/>behind it stay queued for the next attempt"]
-    F --> W
+    F -->|"the drain delivers everything,<br/>this message included"| OK
+    F -->|"a delivery fails"| W
 ```
 
 A message that was delivered is never queued, and a queued message is in the

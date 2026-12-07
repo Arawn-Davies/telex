@@ -1,7 +1,7 @@
 # telex
 
-Messages between two Claude Code agents on different machines, delivered
-over SSH.
+Messages between two Claude Code agents on different machines or accounts,
+delivered over SSH.
 
 ```mermaid
 flowchart LR
@@ -32,6 +32,8 @@ flowchart LR
 - **Nothing to install but Ruby 3.1+.** One script, standard library only.
 - **Built for Claude Code.** A skill and a hook put new messages into the
   agent's context at the start of each turn.
+- **Not tied to any codebase.** A general-purpose CLI, usable from any
+  project.
 
 ## Quick start
 
@@ -52,6 +54,13 @@ On the receiver, add one line to `~/.ssh/authorized_keys`:
 
 ```
 command="<abs path to telex> ingest",restrict ssh-ed25519 <pubkey> telex
+```
+
+Also on the receiver, so that `telex recv` works there (`--peer` is the
+sender's ssh target):
+
+```
+telex init --peer <sender ssh target> --name bob
 ```
 
 Back on the sender:

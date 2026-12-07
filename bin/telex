@@ -560,6 +560,24 @@ ensure
   lock&.close
 end
 
+# Runs the block with INT and TERM (and the other signals Ruby raises) held
+# back: one that arrives meanwhile is raised as usual once the block is over.
+# `Thread.handle_interrupt` holds back TERM and the rest but not INT (Ruby 3.1
+# raises Interrupt at once from its default handler), so INT is caught by a
+# handler that only notes it and then sent again to this process, which raises
+# it from the default handler. An INT that was ignored at start stays ignored.
+def with_signals_deferred
+  pending = false
+  previous = Signal.trap("INT") { pending = true }
+  Signal.trap("INT", previous) if previous == "IGNORE"
+  begin
+    Thread.handle_interrupt(SignalException => :never) { yield }
+  ensure
+    Signal.trap("INT", previous) unless previous == "IGNORE"
+    Process.kill("INT", Process.pid) if pending
+  end
+end
+
 STATE_LOCK = File.join(CONFIG_DIR, "state.lock")
 
 # Runs the block holding an exclusive lock on state.lock: the recv cursor (and
@@ -623,14 +641,18 @@ def flush_outbox(cfg, quiet: false)
   ensure
     # also when the pass is cut short (exit 127, a signal): what was delivered
     # must not stay queued. `deliver` records an id the moment ssh exits 0, so
-    # a signal that lands before it returns still finds that id in DELIVERED_IDS
-    drop_from_outbox(delivered_ids | DELIVERED_IDS.keys)
+    # a signal that lands before it returns still finds that id in DELIVERED_IDS.
+    # The rewrite runs with signals deferred (INT/TERM are raised once it is
+    # done): a signal inside it would leave delivered messages queued while
+    # telex says they were delivered
+    with_signals_deferred { drop_from_outbox(delivered_ids | DELIVERED_IDS.keys) }
   end
   [delivered_ids.size, blocked]
 end
 
 # Removes the entries with these ids from the outbox, from its current contents
-# under the lock, so a message queued by another process meanwhile is kept.
+# under the lock, so a message queued by another process meanwhile is kept. The
+# file is only rewritten when at least one of them is in it.
 def drop_from_outbox(ids)
   return if ids.empty?
 
@@ -640,6 +662,8 @@ def drop_from_outbox(ids)
       e = outbox_entry(l)
       !e.nil? && ids.include?(e["id"])
     end
+    next if keep.length == current.length
+
     begin
       write_atomic(OUTBOX_FILE, keep.join)
     rescue SystemCallError => e
@@ -987,19 +1011,37 @@ rescue SystemCallError
 end
 
 # Writes body to the first free <stem>.patch, <stem>-2.patch, ... in dir, or
-# reuses the first that is a regular file holding exactly this body. Creates
-# with O_EXCL|O_NOFOLLOW and never reads through a symlink.
+# reuses the first that is a regular file holding exactly this body. The body is
+# written whole to a temp file next to it first (see `create_patch`), so a
+# failure or signal never leaves a truncated patch under the final name. Never
+# reads through a symlink.
 def save_patch(dir, stem, body)
   n = 1
   loop do
     path = File.join(dir, n == 1 ? "#{stem}.patch" : "#{stem}-#{n}.patch")
     begin
-      File.open(path, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o666) { |f| f.write(body) }
+      create_patch(path, body)
       return path
     rescue Errno::EEXIST
       return path if same_regular_file?(path, body)
     end
     n += 1
+  end
+end
+
+# Creates PATH holding BODY, or raises Errno::EEXIST if anything is at PATH. The
+# body goes to a fresh 0600 temp file (`write_temp`) in the same directory, given
+# the mode a plain create would have (0666 under the umask), and is then
+# hard-linked to PATH: link(2) fails with EEXIST rather than replacing or
+# following whatever is there, a symlink included, so creation stays exclusive.
+# The temp file is removed afterwards, and on an error or signal.
+def create_patch(path, body)
+  tmp = write_temp(path, body)
+  begin
+    File.chmod(0o666 & ~File.umask, tmp)
+    File.link(tmp, path)
+  ensure
+    remove_temp(tmp)
   end
 end
 

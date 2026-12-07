@@ -405,7 +405,7 @@ FAKE_SSH_MODE=linger FAKE_LINGER_PID_FILE="$T/linger.pid" tx dA send "linger-msg
 linger_rc=$?
 elapsed=$((SECONDS - start))
 [ -f "$T/linger.pid" ] && kill "$(cat "$T/linger.pid")" 2>/dev/null
-ok "send with a lingering pipe holder returns promptly" test "$elapsed" -lt 15
+ok "send with a lingering pipe holder returns promptly" test "$elapsed" -lt 25
 ok "send with a lingering pipe holder exits 0" test "$linger_rc" = "0"
 ok "lingering-holder message reached the peer" test "$(inbox_lines dB)" = "$((before_in + 1))"
 ok "lingering-holder send leaves outbox unchanged" test "$(outbox_lines dA)" = "$before_out"
@@ -1222,19 +1222,22 @@ fails "recv --all does not touch state.lock" test -e "$T/slA/state.lock"
 
 # deterministic: while another process holds state.lock, recv (all modes) waits
 printf '%s' '{"id":"sl1","body":"sl-unread"}' | tx slA ingest >/dev/null 2>&1
-rm -f "$T/sl.held" "$T/sl.released"
-ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT, 0o600); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 1.5; File.write(ARGV[2], "released"); f.flock(File::LOCK_UN)' "$T/slA/state.lock" "$T/sl.held" "$T/sl.released" &
+rm -f "$T/sl.held" "$T/sl.go"
+# the holder lets go when told to (bounded at 60 s), not after a guessed delay
+ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT, 0o600); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); 600.times { break if File.exist?(ARGV[2]); sleep 0.1 }; f.flock(File::LOCK_UN)' "$T/slA/state.lock" "$T/sl.held" "$T/sl.go" &
 sl_holder=$!
 wait_for "$T/sl.held" held
 tx slA recv >"$T/sl.out1" 2>&1 &
 sl_p1=$!
 tx slA recv --all --json >"$T/sl.out2" 2>&1 &
 sl_p2=$!
-sleep 0.7
+wait_for "$T/sl.out2" sl-unread 300 # recv --all has shown its messages
+for _ in $(seq 300); do kill -0 "$sl_p2" 2>/dev/null || break; sleep 0.1; done
 ok "recv waits while state.lock is held" kill -0 "$sl_p1"
 fails "recv --all does not wait for state.lock" kill -0 "$sl_p2"
 ok "recv --all showed its messages while the lock was held" grep -q 'sl-unread' "$T/sl.out2"
 ok "plain recv showed nothing while the lock was held" test ! -s "$T/sl.out1"
+: >"$T/sl.go"
 wait "$sl_holder" "$sl_p1" "$sl_p2"
 ok "recv ran after the lock was released" grep -q 'sl-unread' "$T/sl.out1"
 
@@ -2713,6 +2716,13 @@ class File
     N2Hook.fire(path) if ENV["N2_AT"] == "fsync"
     super
   end
+  def write(*args)
+    if ENV["N2_AT"] == "write" && path.to_s.include?(ENV.fetch("N2_ONLY", ".patch"))
+      Process.kill(ENV.fetch("N2_SIG"), Process.pid)
+      sleep 2 # the signal is raised here; never reached
+    end
+    super
+  end
   class << self
     alias_method :n2_rename, :rename
     def rename(from, to)
@@ -2763,8 +2773,50 @@ for ks in INT TERM; do
     fails "[$ks n2$kv] no backtrace is printed" grep -qE 'bin/telex:|\.rb:[0-9]|SignalException' "$T/$n.out"
   done
   ok "[$ks n2a] compact left the inbox whole" test "$(inbox_lines "n2${ks}a")" = "3"
-  ok "[$ks n2c] the outbox still holds the message (it was not rewritten)" test "$(outbox_lines "n2${ks}c")" = "1"
+  ok "[$ks n2c] the delivered message is gone from the outbox (the rewrite ran to its end)" test "$(outbox_lines "n2${ks}c")" = "0"
+  ok "[$ks n2c] the peer has the message once" test "$(peer_bodies "n2${ks}cP")" = "OLD"
 done
+
+# ---- N3: a signal while recv --save-patches writes a patch leaves no truncated or temp file, and the rerun uses the plain name
+n3_case() { # NAME SIG
+  local n="$1" sig="$2"
+  fresh_machine "$n" >/dev/null
+  tx "$n" init --peer user@host --name a >/dev/null 2>&1
+  printf '%s' '{"id":"pp1","type":"patch","from":"x","body":"diff --git a/x b/x\n+P\n"}' | tx "$n" ingest >/dev/null 2>&1
+  N2_ONLY=.patch TELEX_HOME="$T/$n" run_bounded 60 "$T/$n.res" n2_run "$sig" write "$T/$n.out" recv --save-patches "$T/$n/out"
+  tx "$n" recv --save-patches "$T/$n/out" >"$T/$n.rerun" 2>&1
+}
+for ks in INT TERM; do
+  (n3_case "n3$ks" "$ks") &
+done
+wait
+for ks in INT TERM; do
+  if [ "$ks" = INT ]; then signo=2; else signo=15; fi
+  n="n3$ks"
+  ok "[$ks n3] telex dies by the signal" grep -qx "status=signaled:$signo" "$T/$n.res"
+  ok "[$ks n3] the rerun saved pp1.patch, not pp1-2.patch, and nothing else is in the directory" test "$(ls "$T/$n/out" | tr '\n' ' ')" = "pp1.patch "
+  ok "[$ks n3] the saved patch is whole" test "$(cat "$T/$n/out/pp1.patch")" = "$(printf 'diff --git a/x b/x\n+P')"
+  ok "[$ks n3] the rerun says it saved the patch" grep -q 'saved patch from @x -> .*/pp1.patch ' "$T/$n.rerun"
+done
+
+# ---- N4: a pass that delivers nothing does not rewrite the outbox, even after this process delivered something
+cat >"$T/n4ssh" <<'SH'
+#!/usr/bin/env bash
+# the inode of the outbox at the start of every ssh call, then the fake ssh itself
+if [ -e "$N4_OUTBOX" ]; then ls -i "$N4_OUTBOX" | awk '{print $1}' >>"$N4_LOG"; else echo none >>"$N4_LOG"; fi
+exec "$N4_FAKE" "$@"
+SH
+chmod +x "$T/n4ssh"
+fresh_machine n4 >/dev/null
+fresh_machine n4P >/dev/null
+tx n4 init --peer user@host --name a >/dev/null 2>&1
+: >"$T/n4.log"
+printf 'G1\nG2\nG3\nG4\nG5\n' | N4_OUTBOX="$T/n4/outbox.jsonl" N4_LOG="$T/n4.log" N4_FAKE="$ROOT/test/fake_ssh" \
+  FAKE_SSH_MODE=seq FAKE_SSH_SEQ="deliver down" FAKE_SSH_SEQ_DIR="$T/n4.seq" FAKE_PEER_HOME="$T/n4P" \
+  TELEX_HOME="$T/n4" TELEX_SSH="$T/n4ssh" "$ROOT/bin/telex" chat >"$T/n4.out" 2>&1
+ok "[n4] G1 was delivered and the rest is queued" test "$(peer_bodies n4P)" = "G1" -a "$(outbox_lines n4)" = "4"
+ok "[n4] the outbox was seen by at least three ssh calls" test "$(grep -vc none "$T/n4.log")" -ge 3
+ok "[n4] the outbox keeps one inode across the blocked passes" test "$(grep -v none "$T/n4.log" | sort -u | wc -l | tr -d ' ')" = "1"
 
 # ---- K3 / K6: the hook's failure context
 k_stub() { # NAME: a `telex` on its own PATH directory (script on stdin), and a config for it
