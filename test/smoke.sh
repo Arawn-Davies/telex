@@ -271,6 +271,29 @@ if [ "${TELEX_SLOW_TESTS:-0}" = "1" ]; then
 fi
 unset FAKE_PEER_HOME
 
+# daemon, overlay network and token are gone
+rm_help="$(tx a help 2>&1)"
+fails "help has no [T]ailscale" grep -qi '[T]ailscale' <<<"$rm_help"
+fails "help has no serve" grep -q 'serve' <<<"$rm_help"
+fails "help has no token" grep -qi 'token' <<<"$rm_help"
+fails "help has no old program name (again)" grep -qi 'agen[t]_008' <<<"$rm_help"
+for c in init send flush outbox ingest recv watch chat; do
+  ok "help lists $c" grep -q "^  telex $c" <<<"$rm_help"
+done
+fails "serve is an unknown command" tx a serve
+ok "serve gives an unknown-command message" grep -q 'unknown command' <<<"$(tx a serve 2>&1)"
+fails "bin/telex has no removed or renamed terms" grep -niE 'agen[t]_?008|agen[t]-008|[t]ailscale|[i]nstant messenger|[b]earer|shared [t]oken|Net::[H]TTP|[T]CPServer' "$ROOT/bin/telex"
+
+fresh_machine lgA >/dev/null
+fresh_machine lgB >/dev/null
+printf '%s' '{"peer":"user@host","name":"old","token":"x","port":8420}' >"$T/lgA/config.json"
+tx lgB init --peer user@host --name lgb >/dev/null 2>&1
+legacy_err="$(FAKE_PEER_HOME="$T/lgB" tx lgA send "legacy-cfg" 2>&1 >/dev/null)"
+legacy_rc=$?
+ok "old config send exits 0" test "$legacy_rc" = "0"
+ok "old config send prints nothing on stderr" test -z "$legacy_err"
+ok "old config message reached the peer" inbox_has lgB "legacy-cfg"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"

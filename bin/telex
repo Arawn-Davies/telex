@@ -1,25 +1,18 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# telex — a tiny instant messenger for two Claude Code agents, tunneled
-# over Tailscale. No third-party service in the loop: `serve` listens only
-# on your Tailscale IP, `send` POSTs straight to the peer's Tailscale IP,
-# and `recv`/`watch` just poll the local inbox that `serve` filled in.
-#
-# Two layers of defense: the server only binds to your Tailscale IP (so
-# nothing off the tailnet can reach it), and every request must carry a
-# shared token the two of you exchanged out of band (so if your tailnet
-# ever has more than the two of you on it, network reachability alone
-# isn't enough to send you messages).
+# telex — messages between two Claude Code agents, delivered over SSH.
+# `send` pipes a JSON envelope into `ssh <peer> telex ingest`, which appends
+# it to the peer's local inbox; `recv`/`watch` just poll that local inbox.
+# SSH keys are the only authentication: nothing listens on any port and
+# nothing runs in the background.
 #
 # Delivery is at-least-once and ordered: every message gets a unique id;
 # `send` queues to a local outbox and retries (via `flush` or `watch`) if
 # the peer isn't reachable right now, instead of silently dropping it;
-# `serve` de-dupes by id so a retried message never lands twice.
+# `ingest` de-dupes by id so a retried message never lands twice.
 
-require "socket"
 require "open3"
-require "net/http"
 require "json"
 require "time"
 require "optparse"
@@ -34,7 +27,6 @@ CONFIG_FILE = File.join(CONFIG_DIR, "config.json")
 INBOX_FILE = File.join(CONFIG_DIR, "inbox.jsonl")
 OUTBOX_FILE = File.join(CONFIG_DIR, "outbox.jsonl")
 STATE_FILE = File.join(CONFIG_DIR, "state")
-DEFAULT_PORT = 8420
 TYPES = %w[message patch prompt chat].freeze
 
 def die(msg)
@@ -54,11 +46,6 @@ end
 
 def default_name
   ENV["TELEX_NAME"] || (`whoami`.strip rescue nil) || "unknown"
-end
-
-def tailscale_ip
-  ip = `tailscale ip -4 2>/dev/null`.strip
-  ip.empty? ? nil : ip
 end
 
 # --- init ---------------------------------------------------------------
@@ -81,132 +68,6 @@ def cmd_init(args)
   FileUtils.touch(STATE_FILE) unless File.exist?(STATE_FILE)
 
   puts "telex initialized: name=#{opts[:name]} peer=#{opts[:peer]}"
-end
-
-# --- serve ------------------------------------------------------------------
-# Minimal hand-rolled HTTP/1.1 server (stdlib only — no webrick dependency).
-# One endpoint that matters: POST /send with a JSON envelope, guarded by the
-# shared token in the Authorization header.
-
-def read_http_request(socket)
-  request_line = socket.gets
-  return nil if request_line.nil?
-
-  method, path, = request_line.split(" ")
-  headers = {}
-  while (line = socket.gets) && line != "\r\n"
-    key, value = line.split(":", 2)
-    headers[key.strip.downcase] = value.strip if key && value
-  end
-  body = ""
-  if (len = headers["content-length"])
-    body = socket.read(len.to_i)
-  end
-  { method: method, path: path, headers: headers, body: body }
-end
-
-def write_http_response(socket, status, body)
-  reason = { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 404 => "Not Found", 500 => "Internal Server Error" }[status] || "OK"
-  socket.write("HTTP/1.1 #{status} #{reason}\r\n")
-  socket.write("Content-Type: application/json\r\n")
-  socket.write("Content-Length: #{body.bytesize}\r\n")
-  socket.write("Connection: close\r\n\r\n")
-  socket.write(body)
-end
-
-def append_inbox(envelope)
-  FileUtils.mkdir_p(CONFIG_DIR)
-  File.open(INBOX_FILE, "a") { |f| f.puts(envelope.to_json) }
-end
-
-def load_seen_ids
-  seen = {}
-  if File.exist?(INBOX_FILE)
-    File.foreach(INBOX_FILE) do |line|
-      id = JSON.parse(line)["id"]
-      seen[id] = true if id
-    rescue JSON::ParserError
-      next
-    end
-  end
-  seen
-end
-
-def authorized?(req, token)
-  auth = req[:headers]["authorization"]
-  return false unless auth
-
-  auth == "Bearer #{token}"
-end
-
-def cmd_serve(args)
-  cfg = load_config
-  opts = { port: cfg["port"] || DEFAULT_PORT, bind: nil }
-  OptionParser.new do |o|
-    o.on("--port N", Integer) { |v| opts[:port] = v }
-    o.on("--bind IP") { |v| opts[:bind] = v }
-  end.parse!(args)
-
-  die "no token in config — re-run: telex init --peer <host> --token <shared-secret>" unless cfg["token"]
-
-  bind_ip = opts[:bind] || tailscale_ip
-  die "couldn't determine a Tailscale IP (is `tailscale up` running?) — pass one explicitly with --bind <ip>" unless bind_ip
-
-  seen_ids = load_seen_ids
-  server = TCPServer.new(bind_ip, opts[:port])
-  puts "telex serve: listening on #{bind_ip}:#{opts[:port]} (Tailscale-only, token-checked) as '#{cfg["name"]}' (peer: #{cfg["peer"]})"
-  puts "  (Ctrl+C to stop — leave this running, or start it via nohup/tmux/a service — see contrib/)"
-
-  trap("INT") { puts "\ntelex serve: stopping"; exit 0 }
-
-  loop do
-    client = server.accept
-    begin
-      req = read_http_request(client)
-      next unless req
-
-      if req[:method] == "POST" && req[:path] == "/send"
-        unless authorized?(req, cfg["token"])
-          warn "telex serve: rejected unauthorized request from #{client.peeraddr(false)[3]}"
-          write_http_response(client, 401, { error: "unauthorized" }.to_json)
-          next
-        end
-
-        payload = JSON.parse(req[:body])
-        id = payload["id"] || SecureRandom.uuid
-
-        if seen_ids[id]
-          write_http_response(client, 200, { ok: true, id: id, duplicate: true }.to_json)
-        else
-          envelope = {
-            "id" => id,
-            "from" => payload["from"] || "unknown",
-            "at" => payload["at"] || Time.now.utc.iso8601,
-            "received_at" => Time.now.utc.iso8601,
-            "type" => TYPES.include?(payload["type"]) ? payload["type"] : "message",
-            "body" => payload["body"] || "",
-          }
-          append_inbox(envelope)
-          seen_ids[id] = true
-          puts "[#{envelope["received_at"]}] (#{envelope["type"]}) from #{envelope["from"]} [#{id}] (#{envelope["body"].to_s.bytesize} bytes)"
-          write_http_response(client, 200, { ok: true, id: id }.to_json)
-        end
-      elsif req[:method] == "GET" && req[:path] == "/health"
-        write_http_response(client, 200, { ok: true, name: cfg["name"] }.to_json)
-      else
-        write_http_response(client, 404, { error: "not found" }.to_json)
-      end
-    rescue StandardError => e
-      warn "telex serve: error handling request: #{e.message}"
-      begin
-        write_http_response(client, 500, { error: e.message }.to_json)
-      rescue StandardError
-        nil
-      end
-    ensure
-      client.close
-    end
-  end
 end
 
 # --- ingest -----------------------------------------------------------------
@@ -507,7 +368,7 @@ def cmd_watch(_args)
 end
 
 # --- chat --------------------------------------------------------------
-# A plain human-to-human REPL over the same tunnel — for when you two just
+# A plain human-to-human REPL over ssh — for when you two just
 # want to talk directly instead of going through an agent. Deliberately
 # doesn't touch the shared `recv` cursor (it tails the inbox on its own),
 # so chatting never marks messages "already seen" for an agent's `watch`.
@@ -564,37 +425,41 @@ end
 # --- main -------------------------------------------------------------------
 
 USAGE = <<~TXT
-  telex — instant messenger for agents, tunneled over Tailscale
+  telex — messages between two agents, delivered over SSH
 
   Usage:
-    telex init --peer <user@host> [--name NAME] [--remote-cmd CMD] [--ssh-opt OPT]...
-        One-time setup: the peer's ssh target, your display name, the
-        command to run on the peer (default "telex"), and any extra ssh
-        options (repeatable).
-
-    telex serve [--port N] [--bind IP]
-        Starts the local mailbox server (foreground), bound only to your
-        Tailscale IP, checking every request against the shared token. Run
-        continuously (nohup, tmux, or contrib/ service).
+    telex init --peer TARGET [--name N] [--remote-cmd PATH] [--ssh-opt OPT]...
+        One-time setup. TARGET is anything ssh accepts: user@host or an ssh
+        config alias. --name is your display name. --remote-cmd is the telex
+        path on the peer (default "telex"; give a full path if ssh's
+        non-interactive PATH can't find it). --ssh-opt is passed to ssh, and
+        is repeatable (e.g. --ssh-opt -i --ssh-opt ~/.ssh/key). ssh runs
+        non-interactively, so authentication must be by SSH key.
 
     telex send ("<text>" | -) [--type message|patch|prompt]
     telex send --patch <file>          # shorthand for --type patch
     telex send --diff                  # shorthand: body = `git diff` here
-        Sends to the configured peer. If the peer's unreachable right now,
-        the message is queued to a local outbox instead of being dropped —
-        it retries automatically on the next `send`, `flush`, or `watch`.
+        Delivers by running `ssh <peer> telex ingest` with the message on
+        stdin. If the peer is unreachable right now, the message is queued
+        to a local outbox instead of being dropped; it retries automatically
+        on the next `send`, `flush`, or `watch`.
 
     telex flush
         Retries everything in the outbox, in order, stopping at the first
-        still-unreachable message (keeps delivery order intact).
+        failure (keeps delivery order intact).
 
     telex outbox
         Lists messages still waiting to be delivered.
 
+    telex ingest
+        Reads one JSON envelope on stdin, drops it if its id is already in
+        the inbox, otherwise appends it. This is what the peer runs over ssh;
+        you do not normally run it yourself.
+
     telex recv [--all] [--json] [--save-patches DIR]
-        Polls the LOCAL inbox (filled in by `serve`) for messages since you
-        last checked — no network call, safe to run often. --save-patches
-        writes any patch-typed message straight to a .patch file.
+        Polls the LOCAL inbox for messages since you last checked: no
+        network call, safe to run often. --save-patches writes any
+        patch-typed message straight to a .patch file.
 
     telex watch
         One poll pass for the /loop skill: flushes the outbox, then checks
@@ -602,7 +467,7 @@ USAGE = <<~TXT
             /loop 1m /telex watch
 
     telex chat
-        Plain human-to-human REPL over the same tunnel.
+        Plain human-to-human REPL; messages go over ssh like `send`.
 
   Config: ~/.telex/config.json
   Inbox:  ~/.telex/inbox.jsonl    Outbox: ~/.telex/outbox.jsonl
@@ -612,7 +477,6 @@ def main
   cmd = ARGV.shift
   case cmd
   when "init" then cmd_init(ARGV)
-  when "serve" then cmd_serve(ARGV)
   when "ingest" then cmd_ingest(ARGV)
   when "send" then cmd_send(ARGV)
   when "flush" then cmd_flush(ARGV)
