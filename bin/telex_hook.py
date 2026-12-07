@@ -14,6 +14,23 @@ import subprocess
 import sys
 
 
+DEFAULT_TIMEOUT = 5.0  # seconds; the settings snippet's harness timeout is 10
+
+
+def hook_timeout():
+    """Seconds `telex recv` may run before the hook gives up silently.
+
+    TELEX_HOOK_TIMEOUT is a test seam like TELEX_SSH: used only if it parses as
+    a number above 0 and at most 60, otherwise the default of 5 applies. Nothing
+    but the test suite sets it.
+    """
+    try:
+        value = float(os.environ.get("TELEX_HOOK_TIMEOUT", ""))
+    except ValueError:
+        return DEFAULT_TIMEOUT
+    return value if 0 < value <= 60 else DEFAULT_TIMEOUT
+
+
 def find_telex():
     found = shutil.which("telex")
     if found:
@@ -81,7 +98,7 @@ def main():
     result = subprocess.run(
         [telex, "recv", "--json"],
         capture_output=True,
-        timeout=5, env=env, check=False,
+        timeout=hook_timeout(), env=env, check=False,
     )
     if result.returncode != 0:
         report_failure(result.stderr.decode("utf-8", "replace"), result.returncode)

@@ -167,7 +167,7 @@ stored as `message` on arrival. `chat` is the type `telex chat` sets; `--type
 chat` is accepted and delivers a message labelled `chat`, nothing more. `--to TARGET` overrides the configured peer
 for one send; the outbox only holds messages for the configured peer, so a send
 to a different target does not flush the outbox and, if delivery fails, is not
-queued (it exits 1). A message whose JSON envelope is over 8 MiB (8388608 bytes,
+queued (it exits 1). A `--to` that names the configured peer is a plain send. A message whose JSON envelope is over 8 MiB (8388608 bytes,
 the limit the peer enforces) is refused by `send` and is neither sent nor
 queued; in `chat` such a line is skipped with a notice.
 A body that is not valid UTF-8 (telex carries text only) is refused the same
@@ -187,10 +187,16 @@ already flushing, the message is queued and that process delivers it (`send`
 warns that delivery was deferred, unless that process has already got it out). If the peer is
 unreachable it is queued, not dropped, and goes out on the next `send`,
 `flush`, `watch` or `chat` message. If `send` or `chat` is stopped by Ctrl-C or
-SIGTERM while it delivers, the ssh it started is stopped and the message is
-queued (`telex: interrupted — message queued [id]`; with `--to` it is not
-queued), and telex then dies by the signal, so an enclosing shell loop stops
-too. These queued and deferred warnings
+SIGTERM while it delivers, the ssh it started is stopped, telex says what became
+of the message and then dies by the signal, so an enclosing shell loop stops
+too. The line is `telex: interrupted — ` followed by one of three endings:
+`message queued [id]` (the message is in the outbox, once, and goes out later);
+`your message was delivered [id]` (ssh had already accepted it, or it was queued
+and another process has delivered it since, so it is not queued again); or
+`message not sent` (only for `--to <another target>`, which is never queued,
+when the message had not gone out). A `--to` naming the configured peer
+behaves like a plain `send`. The `remote command not found` error ends with
+the same three endings. These queued and deferred warnings
 normally need no action. If the same `ingest failed (exit N)` warning keeps
 repeating, though, the message at the head of the outbox is being rejected by
 the peer and every later `send` queues behind it: see Troubleshooting.
@@ -354,7 +360,8 @@ killed it), so a broken inbox is not mistaken for no mail.
   the `authorized_keys` line instead. A `send` or `chat` message that hit
   this error is already queued (the error ends with `message queued [id]`), or
   was already delivered by this process (`your message was delivered [id]`:
-  it is not queued again); with `--to` it is never queued (`message not sent`).
+  it is not queued again); with `--to <another target>` it is never queued
+  (`message not sent`, unless it had already been delivered).
   Run `telex flush` after fixing it.
 - **Forced command fails but your own ssh login works**: the forced command
   has no rbenv `PATH`. Use the `PATH=$HOME/.rbenv/shims:$PATH` prefix shown

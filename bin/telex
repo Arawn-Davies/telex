@@ -12,12 +12,35 @@
 # the peer isn't reachable right now, instead of silently dropping it;
 # `ingest` de-dupes by id so a retried message never lands twice.
 
-require "open3"
-require "json"
-require "time"
-require "fileutils"
-require "securerandom"
-require "digest"
+# After INT or TERM (or any other signal Ruby raises) has unwound the stack, so
+# the ensure blocks have run: dies BY that signal, as an unhandled one would, so
+# the parent shell sees a death by signal (which also stops its loops), not an
+# ordinary exit status.
+def die_by_signal(error)
+  signo = error.signo || 2
+  name = Signal.signame(signo)
+  Signal.trap(name, "SYSTEM_DEFAULT")
+  Process.kill(name, Process.pid)
+  sleep 1 # the signal ends the process before this is over
+  exit 128 + signo
+rescue ArgumentError, SystemCallError
+  exit 128 + (signo || 2)
+end
+
+# A signal that arrives while the libraries load is outside `main`'s handling:
+# it ends the process by that signal, as it would later, instead of printing a
+# backtrace. (RubyGems may still raise an error of its own from inside an
+# interrupted `require`; that residual is accepted and not rescued here.)
+begin
+  require "open3"
+  require "json"
+  require "time"
+  require "fileutils"
+  require "securerandom"
+  require "digest"
+rescue SignalException => e
+  die_by_signal(e)
+end
 
 # Every file telex reads is UTF-8 whatever the locale; under LANG=C Ruby
 # would otherwise read it as US-ASCII and JSON.parse would reject non-ASCII.
@@ -398,7 +421,10 @@ def ssh_argv(cfg)
 end
 
 # Runs argv with `input` on stdin. Returns [exit_status_or_nil, stderr_string];
-# nil status means spawn failure, deadline kill, or death by signal. Whatever
+# nil status means spawn failure, deadline kill, or death by signal. The moment
+# ssh has exited, before the readers are joined (which can take seconds when ssh
+# left a descendant holding its pipes), the block, if given, is called with the
+# exit status: that is when the peer is known to have the message. Whatever
 # way this method is left (return, error, INT/TERM raised in the main thread)
 # the ssh child is terminated if it is still alive and the pipes are closed, so
 # no ssh is left behind.
@@ -428,11 +454,12 @@ def run_ssh(argv, input)
 
     return [nil, ""] unless waiter.join(SSH_DEADLINE) # killed by the ensure below
 
+    code = waiter.value.exitstatus
+    yield code if block_given?
     threads.each { |t| t.join(5) }
-    status = waiter.value
     # A process ssh left behind may hold the pipes open; never wait on EOF unbounded.
     stderr = readers[1].join(0) ? readers[1].value.to_s : ""
-    [status.exitstatus, stderr]
+    [code, stderr]
   ensure
     stop_ssh(waiter)
     pipes.each { |io| io.close unless io.closed? }
@@ -475,10 +502,11 @@ DELIVERED_IDS = {}
 def deliver(envelope, cfg)
   id = envelope["id"]
   ATTEMPTED_IDS[id] = true
-  status, stderr = run_ssh(ssh_argv(cfg), envelope.to_json)
+  # recorded as soon as ssh has exited 0, not when run_ssh returns: a signal in
+  # between must not make `settle_own` queue a message the peer already has
+  status, stderr = run_ssh(ssh_argv(cfg), envelope.to_json) { |code| DELIVERED_IDS[id] = true if code == 0 }
   case status
   when 0
-    DELIVERED_IDS[id] = true
     :delivered
   when nil, 255 then :unreachable
   when 127
@@ -1325,6 +1353,7 @@ USAGE = <<~TXT
         is what sets it.
         --to TARGET overrides the configured peer for one send; such a send
         does not flush the outbox, and if it fails it is not queued (exit 1).
+        A --to that names the configured peer is a plain send.
         Text given as an argument is visible to other local users in the
         process list; use `telex send -` (stdin) for anything sensitive.
 
@@ -1389,21 +1418,6 @@ def main
   else
     die "unknown command '#{cmd}' — run: telex help"
   end
-end
-
-# After INT or TERM (or any other signal Ruby raises) has unwound the stack, so
-# the ensure blocks have run: dies BY that signal, as an unhandled one would, so
-# the parent shell sees a death by signal (which also stops its loops), not an
-# ordinary exit status.
-def die_by_signal(error)
-  signo = error.signo || 2
-  name = Signal.signame(signo)
-  Signal.trap(name, "SYSTEM_DEFAULT")
-  Process.kill(name, Process.pid)
-  sleep 1 # the signal ends the process before this is over
-  exit 128 + signo
-rescue ArgumentError, SystemCallError
-  exit 128 + (signo || 2)
 end
 
 # Last resort: a system call error nobody handled is one line, not a backtrace.

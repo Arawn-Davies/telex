@@ -126,6 +126,34 @@ kill_recorded_groups() {
     rm -f "$f"
   done
 }
+# PGREC_RB: Ruby prelude for helpers that start a process group of their own (pgroup: true), which
+# kill_recorded_groups would otherwise never see. It needs TELEX_PGIDS (the .pgids directory in the
+# environment), defines grp_spawn, which records the group there, and makes the helper kill the
+# group and exit on TERM or INT (kill_recorded_groups sends TERM first), and when it ends. The
+# spawned command gets default signal dispositions: the handlers are reset on exec, and the
+# "ignore INT" a job started with & inherits is replaced here.
+PGREC_RB='
+PGDIR = ENV.fetch("TELEX_PGIDS")
+$grp = nil
+def grp_kill
+  Process.kill("KILL", -$grp) if $grp
+rescue SystemCallError
+  nil
+end
+def grp_spawn(*args, **opts)
+  pid = spawn(*args, **opts, pgroup: true)
+  $grp = pid
+  File.write(File.join(PGDIR, pid.to_s), "")
+  pid
+end
+%w[INT TERM].each { |s| Signal.trap(s) { grp_kill; exit 143 } }
+at_exit do
+  grp_kill
+  File.unlink(File.join(PGDIR, $grp.to_s)) if $grp
+rescue SystemCallError
+  nil
+end
+'
 # run_bounded SECS OUT cmd...: run cmd with stdout+stderr in OUT; kill it if it is still running after SECS. Status: cmd's, or 124 when killed.
 # The job's process group id is recorded in $T/.pgids/<pgid> while it runs, so that whoever stops this part (its timeout or its traps) can kill it too.
 run_bounded() {
@@ -477,7 +505,7 @@ ok "chat oversize line leaves stderr empty" test ! -s "$T/ovchat.err"
 
 part_p05() {
 # hook and settings snippet
-hk() { local name="$1"; shift; echo '{}' | TELEX_HOME="$T/$name" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py" "$@"; }
+hk() { local name="$1"; shift; echo '{}' | TELEX_HOOK_TIMEOUT=30 TELEX_HOME="$T/$name" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py" "$@"; }
 hk_ctx() { python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"])'; }
 fresh_machine hkA >/dev/null
 fresh_machine hkB >/dev/null
@@ -506,7 +534,7 @@ ok "hook flags a patch with its size" grep -qE 'patch attached, [0-9]+ bytes' <<
 fails "hook does not inline the patch body" grep -q 'PATCHMARK' <<<"$hk_ptext"
 
 fails "hook and snippet have no removed or renamed terms" grep -niE 'agen[t]_?008|agen[t]-008|[t]ailscale|[i]nstant messenger|[b]earer|shared [t]oken' "$ROOT/bin/telex_hook.py" "$ROOT/claude-integration/hook-settings-snippet.json"
-ok "hook subprocess timeout is 5s, under the snippet's 10s harness timeout" grep -q 'timeout=5,' "$ROOT/bin/telex_hook.py"
+ok "hook subprocess timeout is hook_timeout(), whose default is 5s, under the snippet's 10s harness timeout" grep -q 'timeout=hook_timeout()' "$ROOT/bin/telex_hook.py"
 fails "hook has no 10s subprocess timeout" grep -q 'timeout=10' "$ROOT/bin/telex_hook.py"
 ok "snippet is valid JSON with telex command and status" python3 -c '
 import json,sys
@@ -1780,7 +1808,7 @@ tx rpA recv --all >"$T/rp.fifo" 2>/dev/null &
 rp_wr=$!
 sleep 1
 ok "recv --all is stalled writing to a reader that never reads" kill -0 "$rp_wr"
-rp_hook() { echo '{}' | TELEX_HOME="$T/rpA" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py"; }
+rp_hook() { echo '{}' | TELEX_HOOK_TIMEOUT=30 TELEX_HOME="$T/rpA" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py"; }
 run_bounded 12 "$T/rp.hook" rp_hook
 rp_rc=$?
 ok "the hook completes while recv --all is stalled" test "$rp_rc" = "0"
@@ -2191,7 +2219,7 @@ ok "recv with a path-like suffix succeeds" test "$h6_rc" = "0"
 ok "a path-like suffix does not reach outside the config dir" test "$(cat "$T/esc.tmp" 2>/dev/null)" = "KEEP"
 
 # ---- H7: the hook says so when recv fails
-h7_hook() { echo '{}' | TELEX_HOME="$T/$1" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py"; }
+h7_hook() { echo '{}' | TELEX_HOOK_TIMEOUT=30 TELEX_HOME="$T/$1" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py"; }
 cp_seed h7A 2 0
 rm -f "$T/h7A/state"
 mkdir "$T/h7A/state"
@@ -2364,7 +2392,7 @@ if [ "$(id -u)" != 0 ]; then
   printf '%s\n' garbage '{"id":"k1","from":"x","at":"t","type":"message","body":"K1"}' >"$T/j4R/inbox.jsonl"
   : >"$T/j4R/state.lock"
   chmod 500 "$T/j4R"
-  j4_out="$(echo '{}' | TELEX_HOME="$T/j4R" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py")"
+  j4_out="$(echo '{}' | TELEX_HOOK_TIMEOUT=30 TELEX_HOME="$T/j4R" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py")"
   chmod 700 "$T/j4R"
   ok "[hook] real telex, warning then fatal: the context names the fatal error" grep -q 'cannot use' <<<"$(j4_ctx <<<"$j4_out")"
   fails "[hook] real telex, warning then fatal: the context is not the warning" grep -q 'skipping unreadable' <<<"$(j4_ctx <<<"$j4_out")"
@@ -2446,11 +2474,11 @@ ok "[k4c] a message never attempted behind a failing head is deferred" grep -qF 
 fails "[k4c] and is not called a failure" grep -qF 'failed right now' "$T/k4c.out"
 
 # ---- K7: the fake ssh keeps its temp file under FAKE_SSH_TMPDIR, even when it is SIGKILLed
-mkdir -p "$T/k7tmp"
+mkdir -p "$T/k7tmp" "$T/.pgids"
 printf '{"id":"k7id","from":"a","at":"t","type":"message","body":"k7"}' >"$T/k7.in"
 : >"$T/k7.att"
-k7_res="$(FAKE_SSH_TMPDIR="$T/k7tmp" FAKE_SSH_ATTEMPT_LOG="$T/k7.att" FAKE_SSH_MODE=hang FAKE_HANG_PID_FILE="$T/k7.pid" ruby -Eutf-8 -e '
-  pid = spawn(ARGV[0], in: [ARGV[1], "r"], %i[out err] => File::NULL, pgroup: true)
+k7_res="$(TELEX_PGIDS="$T/.pgids" FAKE_SSH_TMPDIR="$T/k7tmp" FAKE_SSH_ATTEMPT_LOG="$T/k7.att" FAKE_SSH_MODE=hang FAKE_HANG_PID_FILE="$T/k7.pid" ruby -Eutf-8 -e "$PGREC_RB"'
+  pid = grp_spawn(ARGV[0], in: [ARGV[1], "r"], %i[out err] => File::NULL)
   limit = Time.now + 15
   sleep 0.05 until (File.read(ARGV[2]).include?("start") rescue false) || Time.now > limit
   Process.kill("KILL", -pid)
@@ -2461,15 +2489,12 @@ ok "[fake ssh] the killed fake's temp file is under FAKE_SSH_TMPDIR" test "$(ls 
 
 # ---- K2 / K5: INT and TERM during a delivery
 k_sig() { # SIG INFILE OUTFILE cmd...: run cmd in its own group, signal it once its fake ssh is hanging, report how it ended
-  ruby -Eutf-8 -e '
+  ruby -Eutf-8 -e "$PGREC_RB"'
     sig, inp, out, *cmd = ARGV
-    # a job started with & by a non-job-control shell ignores INT, and the ignore
-    # is inherited by everything it starts: undo it for the command under test
-    Signal.trap("INT", "SYSTEM_DEFAULT")
     att = ENV.fetch("FAKE_SSH_ATTEMPT_LOG")
     hp = ENV.fetch("FAKE_HANG_PID_FILE")
     File.write(hp, "")
-    pid = spawn(*cmd, in: [inp, "r"], %i[out err] => [out, "w"], pgroup: true)
+    pid = grp_spawn(*cmd, in: [inp, "r"], %i[out err] => [out, "w"])
     limit = Time.now + 15
     sleep 0.05 until (File.size?(hp) && File.read(att).include?("start")) || Time.now > limit
     Process.kill(sig, pid)
@@ -2511,10 +2536,53 @@ k_sigcase() { # NAME SIG KIND(send|flush|watch) OLD(1|0)
     *) set -- "$kind" ;;
   esac
   FAKE_SSH_MODE=hang FAKE_PEER_HOME="$T/${n}P" FAKE_SSH_ATTEMPT_LOG="$T/$n.att" FAKE_HANG_PID_FILE="$T/$n.hpid" \
-    TELEX_HOME="$T/$n" TELEX_SSH="$ROOT/test/fake_ssh" \
+    TELEX_HOME="$T/$n" TELEX_SSH="$ROOT/test/fake_ssh" TELEX_PGIDS="$T/.pgids" \
     run_bounded 60 "$T/$n.res" k_sig "$sig" "$T/$n.in" "$T/$n.out" "$ROOT/bin/telex" "$@"
 }
+l_sig() { # SIG INFILE OUTFILE cmd...: run cmd in its own group; once the fake ssh has ENDED (the peer has the message) and cmd is still running, signal it
+  ruby -Eutf-8 -e "$PGREC_RB"'
+    sig, inp, out, *cmd = ARGV
+    att = ENV.fetch("FAKE_SSH_ATTEMPT_LOG")
+    lp = ENV.fetch("FAKE_LINGER_PID_FILE")
+    pid = grp_spawn(*cmd, in: [inp, "r"], %i[out err] => [out, "w"])
+    limit = Time.now + 15
+    sleep 0.05 until (File.read(att).include?("end ") rescue false) || Time.now > limit
+    # the fake has exited: wait until telex has reaped it (it has no child any more), so the
+    # signal cannot land before telex has learnt the exit status; telex then spends up to 10 s
+    # waiting for the pipes the lingering sleep holds, and the short pause lets its waiter
+    # thread hand the status over
+    sleep 0.05 until IO.popen(["pgrep", "-P", pid.to_s], err: File::NULL, &:read).strip.empty? || Time.now > limit
+    sleep 0.3
+    puts "alive_at_signal=#{Process.waitpid2(pid, Process::WNOHANG) ? "no" : "yes"}"
+    Process.kill(sig, pid)
+    limit = Time.now + 15
+    res = nil
+    until res || Time.now > limit
+      res = Process.waitpid2(pid, Process::WNOHANG)
+      sleep 0.05 unless res
+    end
+    if res
+      st = res[1]
+      puts(st.signaled? ? "status=signaled:#{st.termsig}" : "status=exit:#{st.exitstatus}")
+    else
+      puts "status=timeout"
+    end
+    # what is still in the group, apart from the sleep the fake ssh left behind
+    linger = File.read(lp).to_i
+    left = IO.popen(["pgrep", "-g", pid.to_s], err: File::NULL, &:read).split.map(&:to_i) - [linger]
+    puts "children=#{left.size}"' "$@"
+}
+l_sigcase() { # NAME SIG: a send whose fake ssh delivered and left a descendant holding its pipes, signalled while telex waits for them
+  local n="$1" sig="$2"
+  k_machines "$n"
+  printf L1-MSG >"$T/$n.in"
+  : >"$T/$n.att"
+  FAKE_SSH_MODE=linger FAKE_PEER_HOME="$T/${n}P" FAKE_SSH_ATTEMPT_LOG="$T/$n.att" FAKE_LINGER_PID_FILE="$T/$n.lpid" \
+    TELEX_HOME="$T/$n" TELEX_SSH="$ROOT/test/fake_ssh" TELEX_PGIDS="$T/.pgids" \
+    run_bounded 60 "$T/$n.res" l_sig "$sig" "$T/$n.in" "$T/$n.out" "$ROOT/bin/telex" send -
+}
 for ks in INT TERM; do
+  (l_sigcase "l1${ks}" "$ks") &
   (k_sigcase "k5${ks}a" "$ks" send 0) &
   (k_sigcase "k5${ks}b" "$ks" send 1) &
   (k_sigcase "k5${ks}c" "$ks" flush 1) &
@@ -2549,6 +2617,41 @@ for ks in INT TERM; do
   ok "[$ks b] the later flush delivers both, in order" test "$(peer_bodies "k5${ks}bP")" = "OLD,SIG-MSG"
   ok "[$ks c] the later flush delivers the older message once" test "$(body_count "k5${ks}cP" inbox OLD)" = "1"
   ok "[$ks d] the later flush delivers the older message once" test "$(body_count "k5${ks}dP" inbox OLD)" = "1"
+done
+
+# ---- L1: a signal after ssh has exited 0 but before telex has finished waiting for its pipes does not queue the delivered message
+for ks in INT TERM; do
+  if [ "$ks" = INT ]; then signo=2; else signo=15; fi
+  n="l1${ks}"
+  ok "[$ks linger] telex was still running when it was signalled" grep -qx 'alive_at_signal=yes' "$T/$n.res"
+  ok "[$ks linger] telex dies by the signal" grep -qx "status=signaled:$signo" "$T/$n.res"
+  ok "[$ks linger] stderr is the one line saying the message was delivered, with its id" test "$(grep -c '' "$T/$n.out")" = "1" -a "$(grep -cE '^telex: interrupted — your message was delivered \[[0-9a-f-]{36}\]$' "$T/$n.out")" = "1"
+  fails "[$ks linger] stderr does not say the message was queued" grep -q 'queued' "$T/$n.out"
+  ok "[$ks linger] the outbox does not contain the message" test "$(outbox_lines "$n")" = "0" -a "$(body_count "$n" outbox L1-MSG)" = "0"
+  ok "[$ks linger] the peer has the message once" test "$(body_count "${n}P" inbox L1-MSG)" = "1"
+  ok "[$ks linger] no child of telex is left" grep -qx 'children=0' "$T/$n.res"
+  k_deliver_flush "$n"
+  ok "[$ks linger] a later flush has nothing to send, and the peer still has one copy" test "$(outbox_lines "$n")" = "0" -a "$(body_count "${n}P" inbox L1-MSG)" = "1"
+done
+
+# ---- L4: a signal while bin/telex loads its libraries ends the process by the signal, with no backtrace
+# (a stand-in open3.rb that signals its own process makes the timing exact)
+mkdir -p "$T/l4lib"
+printf 'Process.kill(ENV.fetch("L4_SIG"), Process.pid)\nsleep 2\n' >"$T/l4lib/open3.rb"
+l4_run() { # SIG OUTFILE
+  # a job started with & by a non-job-control shell ignores INT, and the ignore is
+  # inherited by everything it starts: undo it for the command under test
+  L4_SIG="$1" ruby -Eutf-8 -e '
+    Signal.trap("INT", "SYSTEM_DEFAULT")
+    system("ruby", "-I", ARGV[0], ARGV[1], "help", %i[out err] => [ARGV[2], "w"])
+    st = $?
+    puts(st.signaled? ? "status=signaled:#{st.termsig}" : "status=exit:#{st.exitstatus}")' "$T/l4lib" "$ROOT/bin/telex" "$2"
+}
+for ks in INT TERM; do
+  if [ "$ks" = INT ]; then signo=2; else signo=15; fi
+  run_bounded 20 "$T/l4$ks.res" l4_run "$ks" "$T/l4$ks.out"
+  ok "[$ks during require] telex dies by the signal" grep -qx "status=signaled:$signo" "$T/l4$ks.res"
+  ok "[$ks during require] nothing is printed, in particular no backtrace" test ! -s "$T/l4$ks.out"
 done
 
 # ---- K3 / K6: the hook's failure context
@@ -2606,12 +2709,45 @@ k_stub k6b <<'EOF'
 exec sleep 8
 EOF
 ok "[hook] a timeout stays silent" test -z "$(k_hook k6b)"
+k_stub l6a <<'EOF'
+#!/usr/bin/env python3
+import sys, time
+time.sleep(1)
+sys.stderr.write("telex: slow\n")
+sys.exit(1)
+EOF
+l6_timeout() { # VALUE: hook_timeout() with TELEX_HOOK_TIMEOUT=VALUE (unset when VALUE is "unset")
+  if [ "$1" = unset ]; then unset TELEX_HOOK_TIMEOUT; else export TELEX_HOOK_TIMEOUT="$1"; fi
+  python3 -B -c 'import importlib.util, sys
+spec = importlib.util.spec_from_file_location("telex_hook", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(mod.hook_timeout())' "$ROOT/bin/telex_hook.py"
+}
+for lv in "unset|5.0" "|5.0" "abc|5.0" "0|5.0" "-1|5.0" "61|5.0" "nan|5.0" "inf|5.0" "1e400|5.0" "0.2|0.2" "30|30.0" "60|60.0"; do
+  IFS='|' read -r lin lout <<<"$lv"
+  ok "[hook timeout] TELEX_HOOK_TIMEOUT=${lin:-<empty>} gives $lout" test "$(l6_timeout "$lin")" = "$lout"
+done
+# a stub that takes 1 s: a seam value of 0.2 times out silently; the default and an invalid value do not
+(TELEX_HOOK_TIMEOUT=0.2 k_hook l6a >"$T/l6.short" 2>&1) &
+(k_hook l6a >"$T/l6.default" 2>&1) &
+(TELEX_HOOK_TIMEOUT=abc k_hook l6a >"$T/l6.invalid" 2>&1) &
+wait
+ok "[hook timeout] a seam value of 0.2 times out silently on a 1 s telex" test ! -s "$T/l6.short"
+ok "[hook timeout] the default does not time out a 1 s telex" grep -qF 'telex: slow' "$T/l6.default"
+ok "[hook timeout] an invalid seam value falls back to the default" grep -qF 'telex: slow' "$T/l6.invalid"
 fresh_machine k6c >/dev/null
 ok "[hook] not initialised stays silent" test -z "$(echo '{}' | TELEX_HOME="$T/k6c" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py")"
 
 # ---- K8: the docs
 ok "CLAUDE.md tells a queued result from a remote-command-not-found abort" grep -q 'also ends with `message queued' <(tr -s ' \n' ' ' <"$ROOT/CLAUDE.md")
-ok "README says a failed own attempt is reported as a failure" grep -q 'your message was delivered' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "README says a message already delivered by this process is not queued again" grep -q 'your message was delivered' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "README says a failed own attempt is reported as a failure" grep -q 'failed right now' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "SKILL.md says a failed own attempt is reported as a failure" grep -q 'failed right now' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
+ok "README names the three endings of an interrupted send" grep -qE 'message queued \[id\]. .*your message was delivered \[id\]. .*message not sent' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "SKILL.md names the three endings of an interrupted send" grep -qE 'message queued \[id\]. .*your message was delivered \[id\]. .*message not sent' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
+fails "README does not say --to is never queued without naming another target" grep -qE -- '`--to` (it is not|is never)|with `--to` it is' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+fails "SKILL.md does not say --to is never queued without naming another target" grep -qE -- '`--to` (it is not|is never)|with `--to` it is' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
 ok "README says a signal queues the message and telex dies by the signal" grep -q 'interrupted' <(tr -s ' \n' ' ' <"$ROOT/README.md")
 ok "SKILL.md says a signal queues the message" grep -q 'interrupted' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
 }
