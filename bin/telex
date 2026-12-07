@@ -189,7 +189,7 @@ def cmd_init(args)
   save_config(cfg)
   [INBOX_FILE, OUTBOX_FILE, STATE_FILE].each { |f| File.open(f, "a", 0o600) {} }
   File.chmod(0o700, CONFIG_DIR)
-  [CONFIG_FILE, INBOX_FILE, OUTBOX_FILE, STATE_FILE, OUTBOX_LOCK].each { |f| File.chmod(0o600, f) if File.exist?(f) }
+  [CONFIG_FILE, INBOX_FILE, OUTBOX_FILE, STATE_FILE, OUTBOX_LOCK, STATE_LOCK].each { |f| File.chmod(0o600, f) if File.exist?(f) }
 
   puts "telex initialized: name=#{opts[:name]} peer=#{opts[:peer]}"
 end
@@ -348,6 +348,20 @@ OUTBOX_LOCK = File.join(CONFIG_DIR, "outbox.lock")
 def with_outbox_lock
   ensure_config_dir
   File.open(OUTBOX_LOCK, File::RDWR | File::CREAT, 0o600) do |lock|
+    lock.flock(File::LOCK_EX)
+    yield
+  end
+end
+
+STATE_LOCK = File.join(CONFIG_DIR, "state.lock")
+
+# Runs the block holding an exclusive lock on state.lock: the recv cursor (and
+# anything that rewrites the inbox under it) is read, used and written inside
+# one hold. Lock order is always state.lock first, then the inbox lock, never
+# the other way round.
+def with_state_lock
+  ensure_config_dir
+  File.open(STATE_LOCK, File::RDWR | File::CREAT, 0o600) do |lock|
     lock.flock(File::LOCK_EX)
     yield
   end
@@ -603,47 +617,49 @@ def cmd_recv(args)
     end
   end
 
-  lines = read_inbox_lines_or_die
-  start = show_all ? 0 : cursor_get
-  new_lines = lines[start..] || []
+  with_state_lock do
+    lines = read_inbox_lines_or_die
+    start = show_all ? 0 : cursor_get
+    new_lines = lines[start..] || []
 
-  if new_lines.empty?
-    puts "(no new messages)" unless as_json
-    return false
-  end
-
-  shown = 0
-  new_lines.each_with_index do |line, i|
-    envelope = parse_object(line)
-    if envelope.nil?
-      warn "telex: skipping unreadable inbox line #{start + i + 1}"
-      next
+    if new_lines.empty?
+      puts "(no new messages)" unless as_json
+      return false
     end
-    shown += 1
-    type = envelope["type"] || "message"
 
-    if save_dir && type == "patch"
-      begin
-        path = save_patch(save_dir, patch_basename(envelope), envelope["body"].to_s)
-        puts one_line("saved patch from @#{envelope["from"]} -> #{path} (git apply #{path})") unless as_json
-      rescue SystemCallError => e
-        warn "telex: could not save patch [#{one_line(envelope["id"])}]: #{one_line(e.message)}"
+    shown = 0
+    new_lines.each_with_index do |line, i|
+      envelope = parse_object(line)
+      if envelope.nil?
+        warn "telex: skipping unreadable inbox line #{start + i + 1}"
+        next
+      end
+      shown += 1
+      type = envelope["type"] || "message"
+
+      if save_dir && type == "patch"
+        begin
+          path = save_patch(save_dir, patch_basename(envelope), envelope["body"].to_s)
+          puts one_line("saved patch from @#{envelope["from"]} -> #{path} (git apply #{path})") unless as_json
+        rescue SystemCallError => e
+          warn "telex: could not save patch [#{one_line(envelope["id"])}]: #{one_line(e.message)}"
+        end
+      end
+
+      if as_json
+        puts envelope.to_json
+      else
+        tag = type == "message" ? "" : " [#{one_line(type)}]"
+        puts "── from @#{one_line(envelope["from"])}#{tag} at #{one_line(envelope["at"])} ──"
+        envelope["body"].to_s.scrub("?").each_line { |l| puts "  #{printable(l.chomp)}" }
+        puts
       end
     end
 
-    if as_json
-      puts envelope.to_json
-    else
-      tag = type == "message" ? "" : " [#{one_line(type)}]"
-      puts "── from @#{one_line(envelope["from"])}#{tag} at #{one_line(envelope["at"])} ──"
-      envelope["body"].to_s.scrub("?").each_line { |l| puts "  #{printable(l.chomp)}" }
-      puts
-    end
+    cursor_set(lines.length) unless show_all
+    puts "(no new messages)" if shown.zero? && !as_json
+    shown.positive?
   end
-
-  cursor_set(lines.length) unless show_all
-  puts "(no new messages)" if shown.zero? && !as_json
-  shown.positive?
 end
 
 def cmd_watch(args)

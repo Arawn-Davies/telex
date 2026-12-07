@@ -1056,6 +1056,52 @@ ok "watch still works with no arguments" tx xoA watch
 fails "chat with an argument prints no bye" grep -q 'bye' <<<"$(tx xoA chat x 2>&1 </dev/null)"
 fails "chat --help prints no bye" grep -q 'bye' <<<"$(tx xoA chat --help 2>&1 </dev/null)"
 
+# ---- P2: the recv cursor is locked (state.lock)
+fresh_machine slA >/dev/null
+tx slA init --peer user@host --name sla >/dev/null 2>&1
+printf '%s' '{"id":"sl0","body":"first"}' | tx slA ingest >/dev/null 2>&1
+tx slA recv >/dev/null 2>&1
+ok "recv creates state.lock 0600" mode_is 600 "$T/slA/state.lock"
+rm -f "$T/slA/state.lock"
+(umask 022; tx slA recv --all >/dev/null 2>&1)
+ok "recv --all creates state.lock 0600 too" mode_is 600 "$T/slA/state.lock"
+
+# deterministic: while another process holds state.lock, recv (all modes) waits
+printf '%s' '{"id":"sl1","body":"sl-unread"}' | tx slA ingest >/dev/null 2>&1
+rm -f "$T/sl.held" "$T/sl.released"
+ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT, 0o600); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 1.5; File.write(ARGV[2], "released"); f.flock(File::LOCK_UN)' "$T/slA/state.lock" "$T/sl.held" "$T/sl.released" &
+sl_holder=$!
+wait_for "$T/sl.held" held
+tx slA recv >"$T/sl.out1" 2>&1 &
+sl_p1=$!
+tx slA recv --all --json >"$T/sl.out2" 2>&1 &
+sl_p2=$!
+sleep 0.7
+ok "recv waits while state.lock is held" kill -0 "$sl_p1"
+ok "recv --all waits while state.lock is held" kill -0 "$sl_p2"
+ok "nothing was shown while the lock was held" test ! -s "$T/sl.out1" -a ! -s "$T/sl.out2"
+wait "$sl_holder" "$sl_p1" "$sl_p2"
+ok "recv ran after the lock was released" grep -q 'sl-unread' "$T/sl.out1"
+ok "recv --all ran after the lock was released" grep -q 'sl-unread' "$T/sl.out2"
+
+# concurrent recvs never show a message twice (several rounds, three at once)
+fresh_machine sl2 >/dev/null
+tx sl2 init --peer user@host --name sl2 >/dev/null 2>&1
+sl_dups=0
+sl_lost=0
+for round in 1 2 3 4 5 6; do
+  ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], (1..400).map { |i| JSON.generate("id" => "r#{ARGV[1]}-#{i}", "from" => "x", "body" => "body #{i}") + "\n" }.join)' "$T/sl2/inbox.jsonl" "$round"
+  printf 0 >"$T/sl2/state"
+  for k in 1 2 3; do tx sl2 recv --json >"$T/sl2.out$k" 2>&1 & done
+  wait
+  shown="$(cat "$T/sl2.out1" "$T/sl2.out2" "$T/sl2.out3" | ruby -Eutf-8 -rjson -e 'ids = STDIN.readlines.map { |l| JSON.parse(l)["id"] }; puts "#{ids.size - ids.uniq.size} #{400 - ids.uniq.size}"')"
+  [ "${shown% *}" = "0" ] || sl_dups=$((sl_dups + 1))
+  [ "${shown#* }" = "0" ] || sl_lost=$((sl_lost + 1))
+done
+ok "6 rounds of 3 concurrent recvs: no message shown twice" test "$sl_dups" = "0"
+ok "6 rounds of 3 concurrent recvs: every message shown once" test "$sl_lost" = "0"
+ok "the cursor ends at the line count" test "$(cat "$T/sl2/state")" = "400"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"
