@@ -389,6 +389,18 @@ def cursor_set(n)
   File.write(STATE_FILE, n.to_s, perm: 0o600)
 end
 
+# First free <safe_id>.patch, <safe_id>-2.patch, ... in dir, or the first one
+# that already holds exactly this body (so re-running recv is idempotent).
+def patch_path(dir, safe_id, body)
+  n = 1
+  loop do
+    path = File.join(dir, n == 1 ? "#{safe_id}.patch" : "#{safe_id}-#{n}.patch")
+    return path if !File.exist?(path) || File.binread(path) == body.b
+
+    n += 1
+  end
+end
+
 def cmd_recv(args)
   load_config # just to give a clean error if uninitialized
   show_all = args.include?("--all")
@@ -396,7 +408,7 @@ def cmd_recv(args)
   save_dir = nil
   if (i = args.index("--save-patches"))
     save_dir = args[i + 1]
-    die "--save-patches needs a directory argument" unless save_dir
+    die "--save-patches needs a directory argument" if save_dir.nil? || save_dir.start_with?("-")
     FileUtils.mkdir_p(save_dir)
   end
 
@@ -420,8 +432,9 @@ def cmd_recv(args)
     if save_dir && type == "patch"
       safe_id = envelope["id"].to_s.gsub(/[^A-Za-z0-9_-]/, "_")
       safe_id = SecureRandom.uuid if safe_id.empty?
-      path = File.join(save_dir, "#{safe_id}.patch")
-      File.write(path, envelope["body"].to_s)
+      body = envelope["body"].to_s
+      path = patch_path(save_dir, safe_id, body)
+      File.write(path, body) unless File.exist?(path)
       puts printable("saved patch from @#{envelope["from"]} -> #{path} (git apply #{path})") unless as_json
     end
 
@@ -551,7 +564,8 @@ USAGE = <<~TXT
     telex recv [--all] [--json] [--save-patches DIR]
         Polls the LOCAL inbox for messages since you last checked: no
         network call, safe to run often. --save-patches writes any
-        patch-typed message straight to a .patch file.
+        patch-typed message straight to a .patch file (DIR is required; a name
+        clash with different content becomes <id>-2.patch, -3, ...).
 
     telex watch
         One poll pass for the /loop skill: flushes the outbox, then checks

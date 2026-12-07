@@ -187,7 +187,8 @@ telex recv                          # only messages since you last checked
 telex recv --all                    # replay everything
 telex recv --json                   # one JSON object per message
 telex recv --save-patches DIR       # also write patch messages to DIR/<id>.patch
-                                    # (other characters in the id become _)
+                                    # (other characters in the id become _; if two ids
+                                    # map to one name, later ones get -2, -3, ...)
 ```
 
 In the human-readable output of `recv`, `chat` and `outbox`, control characters

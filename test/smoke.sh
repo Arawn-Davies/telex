@@ -593,6 +593,30 @@ printf '%s' '{"name":"toc"}' >"$T/toC/config.json"
 fails "send --to with no configured peer and ssh down fails" env FAKE_SSH_MODE=down TELEX_HOME="$T/toC" TELEX_SSH="$ROOT/test/fake_ssh" "$ROOT/bin/telex" send --to other@host "no-peer"
 ok "send --to with no configured peer queues nothing" test "$(outbox_lines toC)" = "0"
 
+# --save-patches hardening
+fresh_machine spA >/dev/null
+tx spA init --peer user@host --name spa >/dev/null 2>&1
+mkdir -p "$T/spA/cwd"
+sp_run() { (cd "$T/spA/cwd" && TELEX_HOME="$T/spA" "$ROOT/bin/telex" "$@"); }
+fails "recv --save-patches --json (no dir) dies" sp_run recv --save-patches --json
+ok "recv --save-patches --json says it needs a directory" grep -qF 'telex: --save-patches needs a directory argument' <<<"$(sp_run recv --save-patches --json 2>&1)"
+fails "no directory named --json is created" test -e "$T/spA/cwd/--json"
+fails "recv --save-patches as the last argument dies" sp_run recv --save-patches
+for n in 1 2 3; do
+  case $n in 1) pid='a/b' ;; 2) pid='a?b' ;; 3) pid='a*b' ;; esac
+  ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => ARGV[1], "type" => "patch", "body" => "diff --git a/x b/x\n+BODY#{ARGV[2]}\n"))' "$T/sp$n.json" "$pid" "$n"
+  ingest_in spA "$T/sp$n.json" >/dev/null 2>&1
+done
+ok "colliding ids: recv --save-patches exits 0" sp_run recv --save-patches "$T/spA/out"
+ok "first colliding patch is <id>.patch" test -f "$T/spA/out/a_b.patch"
+ok "second colliding patch is <id>-2.patch" test -f "$T/spA/out/a_b-2.patch"
+ok "third colliding patch is <id>-3.patch" test -f "$T/spA/out/a_b-3.patch"
+ok "colliding patches keep their own bodies" test "$(cat "$T/spA/out/a_b.patch" "$T/spA/out/a_b-2.patch" "$T/spA/out/a_b-3.patch" | grep -c '^+BODY')" = "3"
+ok "each colliding body is distinct" test "$(cat "$T/spA/out/"a_b*.patch | grep '^+BODY' | sort -u | wc -l | tr -d ' ')" = "3"
+sp_run recv --all --save-patches "$T/spA/out" >/dev/null 2>&1
+ok "re-running recv --all --save-patches is idempotent" test "$(find "$T/spA/out" -type f | wc -l | tr -d ' ')" = "3"
+ok "idempotent re-run leaves the bodies unchanged" test "$(cat "$T/spA/out/"a_b*.patch | grep '^+BODY' | sort -u | wc -l | tr -d ' ')" = "3"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"
