@@ -155,9 +155,14 @@ doesn't replace an active `/loop`.
   flushed. A queued message the peer rejects every time (for example one
   over the 8 MiB cap) blocks the ones behind it; tell the user rather than
   editing `~/.telex/outbox.jsonl` yourself.
-- If `send` aborts saying the remote command was not found, the peer needs
-  `telex init --peer <target> --remote-cmd /full/path/to/telex`. That is a
-  config change for the owner to confirm.
+- If `send` aborts saying the remote command was not found, `remote_cmd`
+  in THIS side's config must name the path to telex on the peer: re-run
+  `telex init` with the same `--peer`, `--name` and `--ssh-opt` options as
+  before plus `--remote-cmd /full/path/to/telex` (`init` rewrites the whole
+  config, so omitting them drops the `-i` key and resets `name`), or set
+  `remote_cmd` in `~/.telex/config.json`. With a forced-command key the peer
+  ignores the requested command, so there the fix is the `PATH` prefix in the
+  `authorized_keys` line. That is a config change for the owner to confirm.
 - `telex chat` is for direct human-to-human conversation (e.g. the two
   people quickly hashing something out). It doesn't touch the `recv`
   cursor, so using it never causes an agent's `watch` to miss or skip a

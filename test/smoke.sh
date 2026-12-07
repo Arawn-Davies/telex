@@ -121,6 +121,13 @@ ok "invalid UTF-8 gives a controlled telex: error" grep -q '^telex: ' <<<"$utf_e
 fails "invalid UTF-8 error has no backtrace" grep -qE 'Error|\.rb:[0-9]' <<<"$utf_err"
 ok "invalid UTF-8 ingest leaves inbox unchanged" test "$(inbox_lines b)" = "$before"
 
+fresh_machine emp >/dev/null
+fails "ingest rejects empty stdin" ingest_in emp /dev/null
+emp_err="$(ingest_in emp /dev/null 2>&1 >/dev/null)"
+ok "empty stdin gives a controlled telex: error" grep -q '^telex: ' <<<"$emp_err"
+fails "empty stdin error has no backtrace" grep -qE 'Error|\.rb:[0-9]' <<<"$emp_err"
+fails "empty stdin ingest does not create the inbox" test -e "$T/emp/inbox.jsonl"
+
 printf '%s' '{"id":"s1","body":"hi"}' >"$T/env3.json"
 before="$(inbox_lines b)"
 SSH_ORIGINAL_COMMAND='rm -rf /' ingest_in b "$T/env3.json" >/dev/null 2>&1

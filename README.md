@@ -186,7 +186,9 @@ telex recv --save-patches DIR       # also write patch messages to DIR/<id>.patc
 ```
 
 **Automatic pickup while working.** `telex watch` is one poll pass: it
-flushes the outbox, then runs `recv`, and always exits 0. Drive it with
+flushes the outbox, then runs `recv`, and exits 0 whether or not there was anything to send or read (it exits
+non-zero only if telex is not initialised or the remote command is not
+found). Drive it with
 Claude Code's `/loop` skill:
 
 ```
@@ -215,7 +217,7 @@ The envelope travels on stdin only, never in the argument list. Outcomes:
 |--------------------------------------------------|----------------------------------------------------------|
 | exit 0                                           | delivered                                                |
 | exit 255, 30 s deadline (ssh is killed), ssh not runnable | unreachable: queued in the outbox, retried later |
-| exit 127                                         | aborts with a hint to set `--remote-cmd`; `send` does not queue |
+| exit 127                                         | aborts with a hint to set `remote_cmd`; `send` does not queue |
 | any other exit                                   | queued, with a warning showing the first line of the peer's stderr |
 
 `flush` and `watch` deliver queued messages in order and stop at the first
@@ -274,8 +276,12 @@ The hook runs `python3 "$HOME/telex/bin/telex_hook.py"`, which runs
   using the same `ssh_opts` and `BatchMode=yes` (no prompts). Then run
   `telex flush`.
 - **`remote command not found` (exit 127)**: the peer could not find
-  `telex`. Re-run `init` with `--remote-cmd /full/path/to/telex`, or fix the
-  forced-command path in `authorized_keys`.
+  `telex`. Re-run `telex init` with the same `--peer`, `--name` and
+  `--ssh-opt` options as before plus `--remote-cmd /full/path/to/telex` (`init`
+  rewrites the whole config, so leaving them out drops your `-i` key and
+  resets `name`), or set `remote_cmd` in `~/.telex/config.json`. With a forced
+  command the peer ignores the requested command, so fix the `PATH` prefix in
+  the `authorized_keys` line instead.
 - **Forced command fails but your own ssh login works**: the forced command
   has no rbenv `PATH`. Use the `PATH=$HOME/.rbenv/shims:$PATH` prefix shown
   in the key setup section.

@@ -117,7 +117,12 @@ telex send "telex install check"
 Verify: it prints `sent (message) to <peer> ...`. On the peer, `telex recv`
 should show it. If it prints `queued` instead, ssh could not deliver (exit
 255 or timeout): recheck steps 1 and 4. If it aborts with "remote command
-not found", re-run `init` with `--remote-cmd`. Run `telex flush` after
+not found", re-run `telex init` with the same `--peer`, `--name` and
+`--ssh-opt` options as before plus `--remote-cmd /full/path/to/telex` (`init`
+rewrites the whole config, so omitting them drops the `-i` key and resets
+`name`), or set `remote_cmd` in `~/.telex/config.json`. With a forced-command
+key the peer ignores the requested command, so fix the `PATH` prefix in the
+`authorized_keys` line instead. Run `telex flush` after
 fixing it to send anything queued.
 
 ## 7. Install the Claude Code integration (skill and hook)

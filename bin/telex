@@ -89,7 +89,7 @@ def normalise_envelope(payload)
 end
 
 def cmd_ingest(_args)
-  raw = $stdin.binmode.read(MAX_ENVELOPE_BYTES + 1) || ""
+  raw = $stdin.binmode.read(MAX_ENVELOPE_BYTES + 1) || +""
   die "envelope exceeds #{MAX_ENVELOPE_BYTES} bytes" if raw.bytesize > MAX_ENVELOPE_BYTES
   raw.force_encoding(Encoding::UTF_8)
   die "envelope is not valid UTF-8" unless raw.valid_encoding?
@@ -196,7 +196,9 @@ def deliver(envelope, cfg)
   when 0 then :delivered
   when nil, 255 then :unreachable
   when 127
-    die "remote command not found on #{cfg["peer"]} — set remote_cmd to its full path: telex init --peer #{cfg["peer"]} --remote-cmd /path/to/telex"
+    die "remote command not found on #{cfg["peer"]} — set remote_cmd to the full path of telex on the peer: " \
+        "re-run telex init with the same --peer, --name and --ssh-opt options as before plus " \
+        "--remote-cmd /path/to/telex, or edit remote_cmd in #{CONFIG_FILE}"
   else
     first = stderr.to_s.lines.first.to_s.strip
     warn "telex: #{cfg["peer"]} ingest failed (exit #{status})#{first.empty? ? "" : ": #{first}"}"
@@ -463,7 +465,9 @@ USAGE = <<~TXT
 
     telex watch
         One poll pass for the /loop skill: flushes the outbox, then checks
-        the inbox. Always exits 0.
+        the inbox. Exits 0 whether or not there was anything to send or
+        read; exits non-zero only if telex is not initialised or the remote
+        command is not found.
             /loop 1m /telex watch
 
     telex chat
