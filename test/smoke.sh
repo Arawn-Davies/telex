@@ -566,6 +566,33 @@ ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct3", "from" => "bo\e
 fails "chat output has no raw clear-screen sequence" grep -qF "${ESC}[2J" "$T/ctB.out"
 ok "chat shows one message on one sanitised line" grep -qF 'bo?[2Jb: one two?[2J' "$T/ctB.out"
 
+# send --to a different peer never touches the configured peer's outbox
+fresh_machine toA >/dev/null
+fresh_machine toB >/dev/null
+tx toA init --peer user@host --name toa >/dev/null 2>&1
+tx toB init --peer user@host --name tob >/dev/null 2>&1
+FAKE_SSH_MODE=down tx toA send "to-queued" >/dev/null 2>&1
+ok "to-override setup: one message queued" test "$(outbox_lines toA)" = "1"
+to_ov() { FAKE_SSH_MODE="$1" FAKE_PEER_HOME="$T/toB" FAKE_SSH_LOG="$T/to.log" tx toA send "${@:2}"; }
+: >"$T/to.log"
+ok "send --to other delivers when the peer is up" to_ov deliver --to other@host "to-new"
+ok "send --to other delivers only the new message" test "$(inbox_lines toB)" = "1"
+ok "send --to other made exactly one ssh call" test "$(grep -c '^ingest$' "$T/to.log")" = "1"
+ok "send --to other left the queued message alone" test "$(outbox_lines toA)" = "1"
+ok "the queued message is still the original" test "$(body_count toA outbox to-queued)" = "1"
+to_err="$(to_ov down --to other@host "to-lost" 2>&1 >/dev/null)"
+to_rc=$?
+ok "send --to other with the peer down exits non-zero" test "$to_rc" != "0"
+ok "send --to other failure says it was not queued" grep -qF 'telex: delivery to other@host failed — not queued (--to overrides the configured peer, and the outbox only holds messages for user@host)' <<<"$to_err"
+ok "send --to other failure leaves the outbox unchanged" test "$(outbox_lines toA)" = "1"
+ok "send --to the configured peer still flushes first" to_ov deliver --to user@host "to-same"
+ok "send --to the configured peer delivered queued + new" test "$(inbox_lines toB)" = "3"
+ok "send --to the configured peer emptied the outbox" test "$(outbox_lines toA)" = "0"
+fresh_machine toC >/dev/null
+printf '%s' '{"name":"toc"}' >"$T/toC/config.json"
+fails "send --to with no configured peer and ssh down fails" env FAKE_SSH_MODE=down TELEX_HOME="$T/toC" TELEX_SSH="$ROOT/test/fake_ssh" "$ROOT/bin/telex" send --to other@host "no-peer"
+ok "send --to with no configured peer queues nothing" test "$(outbox_lines toC)" = "0"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"

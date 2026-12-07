@@ -164,7 +164,9 @@ telex send --type prompt "Please verify the cited lines"
 
 Types are `message` (default), `patch` and `prompt`. An unknown type is
 stored as `message` on arrival. `--to TARGET` overrides the configured peer
-for one send. A message whose JSON envelope is over 8 MiB (8388608 bytes,
+for one send; the outbox only holds messages for the configured peer, so a send
+to a different target does not flush the outbox and, if delivery fails, is not
+queued (it exits 1). A message whose JSON envelope is over 8 MiB (8388608 bytes,
 the limit the peer enforces) is refused by `send` and is neither sent nor
 queued; in `chat` such a line is skipped with a notice.
 

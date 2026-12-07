@@ -304,7 +304,10 @@ def cmd_send(args)
   end.parse!(args)
   die "--to must not be empty" if to_given && to_given.strip.empty?
 
-  peer = to_given if to_given
+  # The outbox has no destination: it only ever holds messages for the
+  # configured peer, so a different --to target neither flushes nor queues.
+  override = !to_given.nil? && to_given != cfg["peer"]
+  peer = to_given || peer
   die "no peer configured — run: telex init --peer <ssh-target>" unless peer
 
   body =
@@ -337,10 +340,13 @@ def cmd_send(args)
 
   # Try any already-queued messages first so delivery stays in order.
   peer_cfg = cfg.merge("peer" => peer)
-  flush_outbox(peer_cfg, quiet: true)
+  flush_outbox(peer_cfg, quiet: true) unless override
 
   if deliver(envelope, peer_cfg) == :delivered
     puts "sent (#{type}) to #{peer} [#{envelope["id"]}] (#{body.bytesize} bytes)"
+  elsif override
+    die "delivery to #{peer} failed — not queued (--to overrides the configured peer, " \
+        "and the outbox only holds messages for #{cfg["peer"] || "the configured peer"})"
   else
     queue_outbox(envelope)
     warn "telex: delivery to #{peer} failed right now — queued [#{envelope["id"]}]. " \
@@ -527,6 +533,8 @@ USAGE = <<~TXT
         on the next `send`, `flush`, or `watch`. A message whose JSON
         envelope exceeds 8 MiB (8388608 bytes, the peer's limit) is refused
         up front and is neither sent nor queued.
+        --to TARGET overrides the configured peer for one send; such a send
+        does not flush the outbox, and if it fails it is not queued (exit 1).
 
     telex flush
         Retries everything in the outbox, in order, stopping at the first
