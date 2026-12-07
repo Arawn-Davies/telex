@@ -83,6 +83,7 @@ host keys.
 | `telex send "<text>"` | send a message; `telex send -` reads it from stdin |
 | `telex send --diff` | send the working tree's `git diff` as a patch |
 | `telex recv` | show messages that arrived since the last check |
+| `telex wait` | block until a message arrives, then show it; lets an agent wake on arrival |
 | `telex watch` | one pass: retry anything queued, then `recv` |
 | `telex chat` | a plain person-to-person chat over the same link |
 | `telex outbox` | list what is still queued |

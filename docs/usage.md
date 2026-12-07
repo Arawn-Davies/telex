@@ -99,7 +99,23 @@ In the human-readable output of `recv`, `chat` and `outbox`, control characters
 (except newline and tab) are shown as `?`. `--json` output and saved patch
 files are not altered.
 
-**Automatic pickup while working.** `telex watch` is one poll pass: it
+**Wake on arrival.** `telex wait` blocks until a message arrives, then shows
+it exactly as `recv` would (and marks it read) and exits 0. It reads the local
+inbox only, checking the file's size twice a second, so it makes no network
+call and does not flush the outbox. An agent runs it as a background task: its
+exit wakes the agent, which handles the messages and starts it again, with no
+polling prompts.
+
+```
+telex wait                 # block until something arrives
+telex wait --json          # same, one JSON object per message
+telex wait --timeout 60    # give up after 60 s: exit 2, nothing printed
+```
+
+`wait`, `recv` and the hook share one read cursor, so each message is shown
+once, by whichever sees it first.
+
+**Poll pass.** `telex watch` is one poll pass: it
 flushes the outbox (skipped when another telex process is already flushing),
 then runs `recv`, and exits 0 whether or not there was anything to send or read (it exits
 non-zero only if telex is not initialised, the config is invalid, the inbox

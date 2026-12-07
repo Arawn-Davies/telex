@@ -2919,12 +2919,58 @@ ok "README says a signal queues the message and telex dies by the signal" grep -
 ok "SKILL.md says a signal queues the message" grep -q 'interrupted' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
 }
 
+part_p31() {
+# ---- wait: block until a message arrives, then show it like recv
+wt_env() { printf '{"id":"%s","from":"peer","type":"message","body":"%s"}' "$1" "$2" >"$T/$1.json"; }
+fresh_machine wtA >/dev/null
+tx wtA init --peer user@host --name wta >/dev/null 2>&1
+
+wt_out="$(tx wtA wait --timeout 0.3 2>&1)"; wt_rc=$?
+ok "[wait] exits 2 when the timeout passes with nothing new" test "$wt_rc" = "2"
+ok "[wait] prints nothing on a timeout" test -z "$wt_out"
+
+wt_env wt1 wait-one
+ingest_in wtA "$T/wt1.json" >/dev/null
+wt_out="$(tx wtA wait --timeout 5 2>&1)"; wt_rc=$?
+ok "[wait] returns at once, exit 0, when a message is already unread" test "$wt_rc" = "0"
+ok "[wait] shows the message as recv does" grep -q 'wait-one' <<<"$wt_out"
+ok "[wait] marked it read" grep -q '(no new messages)' <<<"$(tx wtA recv 2>&1)"
+
+tx wtA wait --json --timeout 20 >"$T/wt.out" 2>"$T/wt.err" &
+wt_pid=$!
+sleep 0.8
+ok "[wait] is still blocking while nothing has arrived" kill -0 "$wt_pid"
+ok "[wait] has printed nothing while blocking" test ! -s "$T/wt.out"
+wt_env wt2 wait-two
+ingest_in wtA "$T/wt2.json" >/dev/null
+wait "$wt_pid"; wt_rc=$?
+ok "[wait] wakes and exits 0 when a message arrives" test "$wt_rc" = "0"
+ok "[wait] --json prints the arriving message as one JSON object" test "$(json_get "$T/wt.out" body)" = "wait-two"
+ok "[wait] printed nothing on stderr" test ! -s "$T/wt.err"
+ok "[wait] the arriving message is marked read" grep -q '(no new messages)' <<<"$(tx wtA recv 2>&1)"
+
+printf 'not json\n' >>"$T/wtA/inbox.jsonl"
+wt_out="$(tx wtA wait --timeout 1 2>/dev/null)"; wt_rc=$?
+ok "[wait] an unreadable line alone does not end the wait" test "$wt_rc" = "2"
+ok "[wait] and prints nothing on stdout" test -z "$wt_out"
+
+fails "[wait] rejects a positional argument" tx wtA wait now
+fails "[wait] rejects --timeout 0" tx wtA wait --timeout 0
+fails "[wait] rejects a non-numeric --timeout" tx wtA wait --timeout soon
+fresh_machine wtB >/dev/null
+fails "[wait] needs init" tx wtB wait --timeout 0.2
+ok "[wait] is in the usage text" grep -q '^  telex wait ' <<<"$(tx wtA help 2>&1)"
+ok "[wait] README or docs describe telex wait" grep -q 'telex wait' "$DOCS_MD"
+ok "[wait] SKILL.md tells the agent to keep telex wait running in the background" grep -q 'telex wait --json' "$ROOT/claude-integration/SKILL.md"
+fails "[wait] SKILL.md no longer tells the agent to drive watch with /loop" grep -q '/loop 1m /telex watch' "$ROOT/claude-integration/SKILL.md"
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31"
 # parts that take longest start first
 SLOW_FIRST="p21 p02 p24 p17 p22 p15 p19 p28 p29 p30 p25 p26 p27 p13 p10"
 
