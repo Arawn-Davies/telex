@@ -219,6 +219,23 @@ tx dA flush >/dev/null 2>&1
 ok "retry after ack loss empties outbox" test "$(outbox_lines dA)" = "0"
 ok "retry after ack loss adds no second inbox line" test "$(inbox_lines dB)" = "$((before + 1))"
 
+# a send that queues while a flush is mid-delivery must not be lost
+fresh_machine lkA >/dev/null
+fresh_machine lkB >/dev/null
+tx lkA init --peer user@host --name lka >/dev/null 2>&1
+tx lkB init --peer user@host --name lkb >/dev/null 2>&1
+FAKE_SSH_MODE=down tx lkA send "lockmark-m1" >/dev/null 2>&1
+ok "lock case: first message queued" test "$(outbox_lines lkA)" = "1"
+FAKE_SSH_MODE=slow FAKE_SSH_DELAY=2 FAKE_PEER_HOME="$T/lkB" tx lkA flush >/dev/null 2>&1 &
+sleep 1
+FAKE_SSH_MODE=down tx lkA send "lockmark-m2" >/dev/null 2>&1
+wait
+body_count() { ruby -rjson -e 'puts File.readlines(ARGV[0]).count { |l| JSON.parse(l)["body"] == ARGV[1] }' "$T/$1/$2.jsonl" "$3" 2>/dev/null || echo 0; }
+ok "concurrent flush delivered m1 exactly once" test "$(body_count lkB inbox lockmark-m1)" = "1"
+ok "concurrent send survives the flush: one outbox line" test "$(outbox_lines lkA)" = "1"
+ok "the surviving outbox line is m2" test "$(body_count lkA outbox lockmark-m2)" = "1"
+fails "no outbox temp file is left behind" ls "$T"/lkA/outbox.jsonl.*
+
 # patch and stdin bodies
 printf 'diff --git a/x b/x\n+line\n' >"$T/p.patch"
 ok "send --patch delivers" tx dA send --patch "$T/p.patch"

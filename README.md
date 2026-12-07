@@ -234,6 +234,7 @@ and duplicate messages both exit 0; malformed input exits 1.
 | `~/.telex/config.json`        | your name, peer ssh target, remote command, ssh options |
 | `~/.telex/inbox.jsonl`        | append-only log of every message you have received |
 | `~/.telex/outbox.jsonl`       | messages queued because the peer was unreachable  |
+| `~/.telex/outbox.lock`        | lock file serialising outbox reads and writes; never holds data |
 | `~/.telex/state`              | cursor: how far `recv` has already read           |
 
 ## Security model

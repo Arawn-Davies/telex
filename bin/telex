@@ -206,30 +206,60 @@ def deliver(envelope, cfg)
   end
 end
 
-def queue_outbox(envelope)
+OUTBOX_LOCK = File.join(CONFIG_DIR, "outbox.lock")
+
+# Runs the block holding an exclusive lock on outbox.lock. Never call this
+# around an ssh attempt: the lock only guards short reads and writes.
+def with_outbox_lock
   FileUtils.mkdir_p(CONFIG_DIR)
-  File.open(OUTBOX_FILE, "a") { |f| f.puts(envelope.to_json) }
+  File.open(OUTBOX_LOCK, File::RDWR | File::CREAT, 0o600) do |lock|
+    lock.flock(File::LOCK_EX)
+    yield
+  end
+end
+
+def queue_outbox(envelope)
+  with_outbox_lock do
+    File.open(OUTBOX_FILE, "a") { |f| f.puts(envelope.to_json) }
+  end
 end
 
 # Delivers queued messages in order, stopping at the first failure (so a
 # down peer doesn't reorder delivery). Returns the number successfully sent.
+# The outbox is only rewritten under the lock, from its current contents, so
+# a message queued by another process during delivery is kept.
 def flush_outbox(cfg, quiet: false)
-  lines = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : []
+  lines = with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }
   return 0 if lines.empty?
 
-  remaining = []
-  delivered = 0
+  delivered_ids = []
+  blocked = false
   lines.each do |line|
     envelope = JSON.parse(line)
-    if remaining.empty? && deliver(envelope, cfg) == :delivered
-      delivered += 1
+    if !blocked && deliver(envelope, cfg) == :delivered
+      delivered_ids << envelope["id"]
       puts "flushed queued (#{envelope["type"]}) [#{envelope["id"]}]" unless quiet
     else
-      remaining << line
+      blocked = true
     end
   end
-  File.write(OUTBOX_FILE, remaining.join)
-  delivered
+  return 0 if delivered_ids.empty?
+
+  with_outbox_lock do
+    current = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : []
+    keep = current.reject do |l|
+      id = begin
+        JSON.parse(l)["id"]
+      rescue JSON::ParserError, TypeError
+        next false
+      end
+      !id.nil? && delivered_ids.include?(id)
+    end
+    tmp = "#{OUTBOX_FILE}.#{Process.pid}.tmp"
+    File.write(tmp, keep.join)
+    File.rename(tmp, OUTBOX_FILE)
+  end
+  delivered_ids.size
 end
 
 # --- send -----------------------------------------------------------------
