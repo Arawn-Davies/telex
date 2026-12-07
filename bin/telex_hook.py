@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""UserPromptSubmit hook: surface new agent_008 messages as context, silently.
+"""UserPromptSubmit hook: surface new telex messages as context, silently.
 
 Never errors and never blocks the prompt — any failure just means no
-context gets added. Run standalone: `python3 agent_008_hook.py`.
+context gets added. Run standalone: `python3 telex_hook.py`.
 """
 import json
 import os
@@ -11,20 +11,24 @@ import subprocess
 import sys
 
 
-def find_agent_008():
-    found = shutil.which("agent_008")
+def find_telex():
+    found = shutil.which("telex")
     if found:
         return found
-    fallback = os.path.expanduser("~/agent-008/bin/agent_008")
+    fallback = os.path.expanduser("~/telex/bin/telex")
     return fallback if os.access(fallback, os.X_OK) else None
 
 
 def main():
-    agent_008 = find_agent_008()
-    if not agent_008:
+    telex = find_telex()
+    if not telex:
         return
 
-    config_path = os.path.expanduser("~/.agent_008/config.json")
+    home = os.environ.get("TELEX_HOME")
+    if home:
+        config_path = os.path.join(os.path.expanduser(home), "config.json")
+    else:
+        config_path = os.path.expanduser("~/.telex/config.json")
     if not os.path.exists(config_path):
         return
 
@@ -33,7 +37,7 @@ def main():
     env["PATH"] = shims + os.pathsep + env.get("PATH", "")
 
     result = subprocess.run(
-        [agent_008, "recv", "--json"],
+        [telex, "recv", "--json"],
         capture_output=True, text=True, timeout=10, env=env, check=False,
     )
     out = result.stdout.strip()
@@ -57,9 +61,9 @@ def main():
         if m.get("type") == "patch":
             # A diff can be huge -- don't dump it into auto-surfaced context.
             # Just flag it's waiting; the agent pulls it out deliberately.
-            return f"(patch attached, {len(body)} bytes -- run `agent_008 recv --save-patches <dir>` to pull it out)"
+            return f"(patch attached, {len(body)} bytes -- run `telex recv --save-patches <dir>` to pull it out)"
         if len(body) > 4000:
-            return body[:4000] + f"... [truncated, {len(body)} bytes total -- `agent_008 recv --all` for the full text]"
+            return body[:4000] + f"... [truncated, {len(body)} bytes total -- `telex recv --all` for the full text]"
         return body
 
     lines = [
@@ -68,11 +72,11 @@ def main():
         for m in messages
     ]
     context = (
-        f"You have {len(messages)} new agent_008 message(s) from your collaborator "
+        f"You have {len(messages)} new telex message(s) from your collaborator "
         f"(already marked read by this check):\n" + "\n".join(lines) +
         "\n\nIf a message is type 'prompt', it's asking you to actually do something "
         "(e.g. verify cited evidence) — don't just acknowledge it. If type 'patch', "
-        "pull it out with `agent_008 recv --save-patches <dir>` before applying."
+        "pull it out with `telex recv --save-patches <dir>` before applying."
     )
     print(json.dumps({
         "hookSpecificOutput": {

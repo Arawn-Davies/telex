@@ -294,6 +294,43 @@ ok "old config send exits 0" test "$legacy_rc" = "0"
 ok "old config send prints nothing on stderr" test -z "$legacy_err"
 ok "old config message reached the peer" inbox_has lgB "legacy-cfg"
 
+# hook and settings snippet
+hk() { local name="$1"; shift; echo '{}' | TELEX_HOME="$T/$name" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py" "$@"; }
+hk_ctx() { python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"])'; }
+fresh_machine hkA >/dev/null
+fresh_machine hkB >/dev/null
+fresh_machine hkC >/dev/null
+fresh_machine hkD >/dev/null
+tx hkB init --peer user@host --name hkb >/dev/null 2>&1
+tx hkC init --peer user@host --name hkc >/dev/null 2>&1
+tx hkD init --peer user@host --name hkd >/dev/null 2>&1
+
+ok "hook with no config exits 0" hk hkA
+test -z "$(hk hkA 2>&1)"; ok "hook with no config prints nothing" test $? -eq 0
+ok "hook with empty inbox exits 0" hk hkC
+test -z "$(hk hkC 2>&1)"; ok "hook with empty inbox prints nothing" test $? -eq 0
+
+printf '%s' '{"id":"h1","from":"peer","body":"hook-body-marker"}' | tx hkB ingest >/dev/null 2>&1
+hk_out="$(hk hkB 2>/dev/null)"
+ok "hook output is JSON" python3 -c 'import json,sys; json.loads(sys.argv[1])' "$hk_out"
+hk_text="$(hk_ctx <<<"$hk_out" 2>/dev/null)"
+ok "hook context mentions telex" grep -q 'telex' <<<"$hk_text"
+ok "hook context has the message body" grep -q 'hook-body-marker' <<<"$hk_text"
+test -z "$(hk hkB 2>&1)"; ok "hook marks messages read" test $? -eq 0
+
+python3 -c 'import json; print(json.dumps({"id":"h2","from":"peer","type":"patch","body":"diff --git a/x b/x\n+PATCHMARK\n"}))' | tx hkD ingest >/dev/null 2>&1
+hk_ptext="$(hk_ctx <<<"$(hk hkD 2>/dev/null)" 2>/dev/null)"
+ok "hook flags a patch with its size" grep -qE 'patch attached, [0-9]+ bytes' <<<"$hk_ptext"
+fails "hook does not inline the patch body" grep -q 'PATCHMARK' <<<"$hk_ptext"
+
+fails "hook and snippet have no removed or renamed terms" grep -niE 'agen[t]_?008|agen[t]-008|[t]ailscale|[i]nstant messenger|[b]earer|shared [t]oken' "$ROOT/bin/telex_hook.py" "$ROOT/claude-integration/hook-settings-snippet.json"
+ok "snippet is valid JSON with telex command and status" python3 -c '
+import json,sys
+h=json.load(open(sys.argv[1]))["hooks"]["UserPromptSubmit"][0]["hooks"][0]
+assert h["command"]=="python3 \"$HOME/telex/bin/telex_hook.py\" 2>/dev/null"
+assert h["statusMessage"]=="Checking telex inbox..."
+' "$ROOT/claude-integration/hook-settings-snippet.json"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"
