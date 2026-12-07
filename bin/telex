@@ -415,13 +415,21 @@ def queue_outbox(envelope)
   end
 end
 
-# Delivers queued messages in order, stopping at the first failure (so a
-# down peer doesn't reorder delivery). Returns the number successfully sent.
-# The outbox is only rewritten under the lock, from its current contents, so
-# a message queued by another process during delivery is kept.
+# Number of readable entries waiting in the outbox. Unreadable lines are not
+# messages: they are never delivered and never block anything.
+def outbox_pending
+  with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }.count { |l| parse_object(l) }
+end
+
+# One pass over the outbox: delivers queued messages in order, stopping at the
+# first failure (so a down peer doesn't reorder delivery). Returns
+# [delivered, blocked]: how many were sent, and whether a readable entry was
+# left undelivered. The outbox is only rewritten under the lock, from its
+# current contents, so a message queued by another process during delivery is
+# kept.
 def flush_outbox(cfg, quiet: false)
   lines = with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }
-  return 0 if lines.empty?
+  return [0, false] if lines.empty?
 
   delivered_ids = []
   blocked = false
@@ -438,7 +446,7 @@ def flush_outbox(cfg, quiet: false)
       blocked = true
     end
   end
-  return 0 if delivered_ids.empty?
+  return [0, blocked] if delivered_ids.empty?
 
   with_outbox_lock do
     current = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : []
@@ -450,7 +458,42 @@ def flush_outbox(cfg, quiet: false)
     File.write(tmp, keep.join, perm: 0o600)
     File.rename(tmp, OUTBOX_FILE)
   end
-  delivered_ids.size
+  [delivered_ids.size, blocked]
+end
+
+# Called with flush.lock held. Repeats the pass while it delivered something and
+# readable entries are still waiting (a message queued by another process while
+# this one was working): stops when the outbox is empty or a pass is blocked.
+# Returns [delivered, blocked].
+def drain_outbox(cfg, quiet: false)
+  total = 0
+  loop do
+    n, blocked = flush_outbox(cfg, quiet: quiet)
+    total += n
+    return [total, blocked] if blocked || n.zero? || outbox_pending.zero?
+  end
+end
+
+# Called with flush.lock NOT held, after a pass that was not blocked. A process
+# that found the lock busy has queued its message and left, relying on the
+# holder to look again: so look again, and while readable entries are waiting
+# try the lock without blocking and drain. Stops when the outbox is empty, a
+# drain is blocked, or someone else holds the lock (they will look). Returns
+# how many messages it delivered.
+def drain_after_unlock(cfg, quiet: false)
+  total = 0
+  while outbox_pending.positive?
+    blocked = false
+    got = with_flush_lock do |locked|
+      next false unless locked
+
+      n, blocked = drain_outbox(cfg, quiet: quiet)
+      total += n
+      true
+    end
+    break if !got || blocked
+  end
+  total
 end
 
 # --- send -----------------------------------------------------------------
@@ -515,35 +558,62 @@ def cmd_send(args)
   die "message too large: envelope is #{size} bytes, limit is #{MAX_ENVELOPE_BYTES} bytes" if size > MAX_ENVELOPE_BYTES
 
   # Try any already-queued messages first so delivery stays in order. The
-  # flush lock is held across that flush and this message's own delivery; if
-  # another process holds it, delivering directly would overtake the queue, so
-  # the message is queued instead.
+  # flush lock is held across that flush and this message's own delivery. If a
+  # message is still queued after the flush (the head is blocked), delivering
+  # this one would overtake it, so it is queued behind it instead. If another
+  # process holds the lock, the message is queued first and the lock tried once
+  # more: the holder may already have looked at the outbox for the last time.
+  # A failed delivery is queued inside the lock so nothing slips in ahead.
   peer_cfg = cfg.merge("peer" => peer)
+  behind = 0
   result =
     if override
       deliver(envelope, peer_cfg)
     else
       with_flush_lock do |locked|
-        if locked
-          flush_outbox(peer_cfg, quiet: true)
-          deliver(envelope, peer_cfg)
-        else
+        if !locked
+          queue_outbox(envelope)
           :busy
+        else
+          drain_outbox(peer_cfg, quiet: true)
+          behind = outbox_pending
+          if behind.positive?
+            queue_outbox(envelope)
+            :behind
+          else
+            r = deliver(envelope, peer_cfg)
+            queue_outbox(envelope) unless r == :delivered
+            r
+          end
         end
       end
     end
 
+  if result == :busy
+    drain_after_unlock(peer_cfg, quiet: true)
+    result = :delivered unless outbox_has_id?(envelope["id"])
+  end
+
   if result == :delivered
     puts "sent (#{type}) to #{peer} [#{envelope["id"]}] (#{body.bytesize} bytes)"
+    drain_after_unlock(peer_cfg, quiet: true) unless override
   elsif override
     die "delivery to #{peer} failed — not queued (--to overrides the configured peer, " \
         "and the outbox only holds messages for #{cfg["peer"]})"
   else
-    queue_outbox(envelope)
-    why = result == :busy ? "deferred (#{FLUSH_BUSY})" : "failed right now"
+    why =
+      case result
+      when :busy then "deferred (#{FLUSH_BUSY})"
+      when :behind then "deferred (queued behind #{behind} undelivered message(s))"
+      else "failed right now"
+      end
     warn "telex: delivery to #{peer} #{why} — queued [#{envelope["id"]}]. " \
          "It'll go out via `telex flush` or the next `telex watch` poll — nothing is lost."
   end
+end
+
+def outbox_has_id?(id)
+  with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }.any? { |l| parse_object(l)&.fetch("id", nil) == id }
 end
 
 # --- flush / outbox ---------------------------------------------------------
@@ -551,13 +621,16 @@ end
 def cmd_flush(args)
   no_arguments!("flush", args)
   cfg = load_config
+  delivered = 0
+  blocked = false
   with_flush_lock do |locked|
     return puts("telex flush: #{FLUSH_BUSY}") unless locked
 
-    delivered = flush_outbox(cfg)
-    pending = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE).size : 0
-    puts "telex flush: delivered #{delivered}, #{pending} still pending" if delivered.zero? || pending.positive?
+    delivered, blocked = drain_outbox(cfg)
   end
+  delivered += drain_after_unlock(cfg) unless blocked
+  pending = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE).size : 0
+  puts "telex flush: delivered #{delivered}, #{pending} still pending" if delivered.zero? || pending.positive?
 end
 
 def cmd_outbox(args)
@@ -773,7 +846,12 @@ def cmd_watch(args)
   no_arguments!("watch", args)
   cfg = load_config
   # a busy flush lock means another process is already flushing: skip it
-  delivered = with_flush_lock { |locked| locked ? flush_outbox(cfg, quiet: true) : 0 }
+  delivered = 0
+  blocked = true
+  with_flush_lock do |locked|
+    delivered, blocked = drain_outbox(cfg, quiet: true) if locked
+  end
+  delivered += drain_after_unlock(cfg, quiet: true) unless blocked
   found = cmd_recv([])
   bits = []
   bits << "flushed #{delivered} queued" if delivered.positive?
@@ -847,17 +925,33 @@ def chat_session
       puts "  (message too large: #{size} bytes, limit is #{MAX_ENVELOPE_BYTES} bytes — skipped)"
       next
     end
+    behind = 0
     result = with_flush_lock do |locked|
-      if locked
-        flush_outbox(cfg, quiet: true)
-        deliver(envelope, cfg)
-      else
+      if !locked
+        queue_outbox(envelope)
         :busy
+      else
+        drain_outbox(cfg, quiet: true)
+        behind = outbox_pending
+        if behind.positive?
+          queue_outbox(envelope)
+          :behind
+        else
+          r = deliver(envelope, cfg)
+          queue_outbox(envelope) unless r == :delivered
+          r
+        end
       end
     end
-    unless result == :delivered
-      queue_outbox(envelope)
-      puts(result == :busy ? "  (#{FLUSH_BUSY} — queued, will retry)" : "  (#{peer} delivery failed — queued, will retry)")
+    if result == :busy
+      drain_after_unlock(cfg, quiet: true)
+      result = :delivered unless outbox_has_id?(envelope["id"])
+    end
+    case result
+    when :delivered then drain_after_unlock(cfg, quiet: true)
+    when :busy then puts "  (#{FLUSH_BUSY} — queued, will retry)"
+    when :behind then puts "  (queued behind #{behind} undelivered message(s), will retry)"
+    else puts "  (#{peer} delivery failed — queued, will retry)"
     end
   end
 ensure

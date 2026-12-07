@@ -98,6 +98,23 @@ cp_seed() {
   ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], (1..ARGV[1].to_i).map { |i| JSON.generate("id" => "c#{i}", "from" => "x", "at" => "t", "received_at" => "t", "type" => "message", "body" => "body c#{i}") + "\n" }.join)' "$T/$1/inbox.jsonl" "$2"
   printf '%s' "$3" >"$T/$1/state"
 }
+# run_bounded SECS OUT cmd...: run cmd with stdout+stderr in OUT; kill it if it is still running after SECS. Status: cmd's, or 124 when killed.
+run_bounded() {
+  local secs="$1" out="$2" pid i=0
+  shift 2
+  "$@" >"$out" 2>&1 </dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt $((secs * 10)) ]; do sleep 0.1; i=$((i + 1)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    pkill -KILL -P "$pid" 2>/dev/null
+    kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    return 124
+  fi
+  wait "$pid"
+}
+# peer_bodies NAME: the peer inbox bodies, comma-joined
+peer_bodies() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["body"] }.join(",")' "$T/$1/inbox.jsonl"; }
 inbox_ids() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| (JSON.parse(l)["id"] rescue "?") }.join(",")' "$T/$1/inbox.jsonl"; }
 
 
@@ -275,8 +292,9 @@ sleep 1
 FAKE_SSH_MODE=down tx lkA send "lockmark-m2" >/dev/null 2>&1
 wait
 ok "concurrent flush delivered m1 exactly once" test "$(body_count lkB inbox lockmark-m1)" = "1"
-ok "concurrent send survives the flush: one outbox line" test "$(outbox_lines lkA)" = "1"
-ok "the surviving outbox line is m2" test "$(body_count lkA outbox lockmark-m2)" = "1"
+ok "concurrent send survives the flush and is drained by it: outbox empty" test "$(outbox_lines lkA)" = "0"
+ok "the concurrent send reached the peer exactly once" test "$(body_count lkB inbox lockmark-m2)" = "1"
+ok "the concurrent send went out after m1" test "$(peer_bodies lkB)" = "lockmark-m1,lockmark-m2"
 fails "no outbox temp file is left behind" ls "$T"/lkA/outbox.jsonl.*
 
 # patch and stdin bodies
@@ -1198,7 +1216,7 @@ ok "the queued warning gives the reason" grep -qF 'another telex process is flus
 ok "the send did not deliver directly" test "$(body_count flB inbox fl-m3)" = "0"
 ok "the send queued its message" test "$(body_count flA outbox fl-m3)" = "1"
 wait "$fl_bg"
-ok "the background flush finished cleanly" test "$(grep -c '^flushed queued' "$T/fl.bg")" = "2"
+ok "the background flush finished cleanly, draining the message queued meanwhile" test "$(grep -c '^flushed queued' "$T/fl.bg")" = "3"
 tx flA flush >/dev/null 2>&1
 ok "after a final flush the outbox is empty" test "$(outbox_lines flA)" = "0"
 ok "the peer got each message exactly once, in order" test "$(ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["body"] }.join(",")' "$T/flB/inbox.jsonl")" = "fl-m1,fl-m2,fl-m3"
@@ -1445,14 +1463,135 @@ ok "the positional form still works" env FAKE_SSH_MODE=down TELEX_HOME="$T/pvA" 
 ok "the positional form queued its text" test "$(body_count pvA outbox still-positional)" = "1"
 }
 
+part_p21() {
+# ---- F1: a new message never overtakes queued ones
+fresh_machine nqA >/dev/null
+fresh_machine nqB >/dev/null
+tx nqA init --peer user@host --name nqa >/dev/null 2>&1
+tx nqB init --peer user@host --name nqb >/dev/null 2>&1
+export FAKE_PEER_HOME="$T/nqB"
+# a head the peer rejects (blank body) while the peer accepts everything else
+printf '%s\n' '{"id":"nq-rej","from":"x","at":"t","type":"message","body":" "}' >"$T/nqA/outbox.jsonl"
+nq_err="$(printf 'nq-new' | tx nqA send - 2>&1 >/dev/null)"
+nq_rc=$?
+ok "send behind a rejected head exits 0" test "$nq_rc" = "0"
+ok "send behind a rejected head says queued behind 1 undelivered message(s)" grep -qF 'queued behind 1 undelivered message(s)' <<<"$nq_err"
+ok "send behind a rejected head is not delivered" test "$(body_count nqB inbox nq-new)" = "0"
+ok "send behind a rejected head is queued after it" test "$(body_count nqA outbox nq-new)" = "1" -a "$(outbox_lines nqA)" = "2"
+ok "the rejected message is still the head" grep -q 'nq-rej' <<<"$(head -n 1 "$T/nqA/outbox.jsonl")"
+nq_chat="$(printf 'nq-chat\n' | tx nqA chat 2>&1)"
+ok "chat behind a rejected head says queued behind 2 (the head and the earlier send)" grep -qF 'queued behind 2 undelivered message(s)' <<<"$nq_chat"
+ok "chat behind a rejected head is not delivered" test "$(body_count nqB inbox nq-chat)" = "0"
+ok "chat behind a rejected head is queued" test "$(body_count nqA outbox nq-chat)" = "1"
+nq_err="$(printf 'nq-third' | tx nqA send - 2>&1 >/dev/null)"
+ok "the count in the warning follows the outbox" grep -qF 'queued behind 3 undelivered message(s)' <<<"$nq_err"
+# unreadable lines are not undelivered messages
+fresh_machine nqU >/dev/null
+tx nqU init --peer user@host --name nqu >/dev/null 2>&1
+printf 'garbage\n' >"$T/nqU/outbox.jsonl"
+nq_err="$(printf 'nq-unr' | tx nqU send - 2>&1 >/dev/null)"
+fails "an unreadable outbox line does not make a send queue behind it" grep -q 'queued behind' <<<"$nq_err"
+ok "a send past an unreadable line is delivered" test "$(body_count nqB inbox nq-unr)" = "1"
+
+# ack lost on the head: later messages queue behind it, then everything arrives once and in order
+fresh_machine nqC >/dev/null
+fresh_machine nqD >/dev/null
+tx nqC init --peer user@host --name nqc >/dev/null 2>&1
+tx nqD init --peer user@host --name nqd >/dev/null 2>&1
+export FAKE_PEER_HOME="$T/nqD"
+for n in 1 2 3; do FAKE_SSH_MODE=drop-after tx nqC send "da-$n" >/dev/null 2>&1; done
+ok "after three ack-lost sends the peer holds only the first" test "$(peer_bodies nqD)" = "da-1"
+ok "after three ack-lost sends all three are queued" test "$(outbox_lines nqC)" = "3"
+tx nqC flush >/dev/null 2>&1
+ok "a later flush delivers everything once, in send order" test "$(peer_bodies nqD)" = "da-1,da-2,da-3"
+ok "and empties the outbox" test "$(outbox_lines nqC)" = "0"
+
+# ---- F2: a message queued while flush.lock was busy is not stranded
+fresh_machine drA >/dev/null
+fresh_machine drB >/dev/null
+tx drA init --peer user@host --name dra >/dev/null 2>&1
+tx drB init --peer user@host --name drb >/dev/null 2>&1
+export FAKE_PEER_HOME="$T/drB"
+DRL="$T/dr.att"
+dr_offsets=(0 0.1 0.2 0.3 0.35 0.4 0.45 0.5 0.25 0.15)
+dr_want=""
+for r in 1 2 3 4 5 6 7 8 9 10; do
+  : >"$DRL"
+  FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.4 tx drA send "A-$r" >/dev/null 2>&1 &
+  dr_a=$!
+  wait_for "$DRL" start 50
+  sleep "${dr_offsets[$((r - 1))]}"
+  FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.4 tx drA send "B-$r" >/dev/null 2>&1 &
+  dr_b=$!
+  wait "$dr_a" "$dr_b"
+  dr_want="$dr_want${dr_want:+,}A-$r,B-$r"
+  [ "$(outbox_lines drA)" = "0" ] || break
+done
+ok "10 rounds: the outbox is empty once both sends have exited" test "$(outbox_lines drA)" = "0"
+ok "10 rounds: the peer holds every message exactly once, A before B each round" test "$(peer_bodies drB)" = "$dr_want"
+
+# flush as the holder: a message queued during it is drained by it
+fresh_machine drC >/dev/null
+fresh_machine drD >/dev/null
+tx drC init --peer user@host --name drc >/dev/null 2>&1
+tx drD init --peer user@host --name drd >/dev/null 2>&1
+export FAKE_PEER_HOME="$T/drD"
+FAKE_SSH_MODE=down tx drC send "F-1" >/dev/null 2>&1
+: >"$DRL"
+FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.6 tx drC flush >/dev/null 2>&1 &
+dr_a=$!
+wait_for "$DRL" start 50
+FAKE_SSH_MODE=down tx drC send "F-2" >/dev/null 2>&1
+wait "$dr_a"
+ok "flush drains a message queued during it: outbox empty" test "$(outbox_lines drC)" = "0"
+ok "flush drains a message queued during it: delivered in order" test "$(peer_bodies drD)" = "F-1,F-2"
+# watch as the holder
+FAKE_SSH_MODE=down tx drC send "W-1" >/dev/null 2>&1
+: >"$DRL"
+FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.6 tx drC watch >/dev/null 2>&1 &
+dr_a=$!
+wait_for "$DRL" start 50
+FAKE_SSH_MODE=down tx drC send "W-2" >/dev/null 2>&1
+wait "$dr_a"
+ok "watch drains a message queued during it: outbox empty" test "$(outbox_lines drC)" = "0"
+ok "watch drains a message queued during it: delivered in order" test "$(peer_bodies drD)" = "F-1,F-2,W-1,W-2"
+# chat as the holder: its own line is delivered slowly, a message queued meanwhile is drained
+: >"$DRL"
+{ echo "C-1"; wait_for "$DRL" start 50; FAKE_SSH_MODE=down tx drC send "C-2" >/dev/null 2>&1; } | FAKE_SSH_ATTEMPT_LOG="$DRL" FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.6 tx drC chat >/dev/null 2>&1
+ok "chat drains a message queued during its delivery: outbox empty" test "$(outbox_lines drC)" = "0"
+ok "chat drains a message queued during its delivery: delivered in order" test "$(peer_bodies drD)" = "F-1,F-2,W-1,W-2,C-1,C-2"
+
+# ---- F3: a failed delivery is queued while flush.lock is still held
+fresh_machine f3A >/dev/null
+tx f3A init --peer user@host --name f3a >/dev/null 2>&1
+F3L="$T/f3.att"
+: >"$F3L"
+FAKE_SSH_ATTEMPT_LOG="$F3L" FAKE_SSH_MODE=slowdown FAKE_SSH_DELAY=1.5 tx f3A send "f3-msg" >/dev/null 2>&1 &
+f3_a=$!
+wait_for "$F3L" start 50
+rm -f "$T/f3.held"
+ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT, 0o600); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 3' "$T/f3A/outbox.lock" "$T/f3.held" &
+f3_h=$!
+wait_for "$T/f3.held" held
+wait_for "$F3L" end 50
+sleep 0.3
+run_bounded 6 "$T/f3.flush" tx f3A flush
+f3_rc=$?
+ok "flush returned promptly while a failed send was still queueing" test "$f3_rc" = "0"
+ok "flush backed off: the sender still held flush.lock" test "$(cat "$T/f3.flush")" = "telex flush: another telex process is flushing the outbox"
+wait "$f3_a" "$f3_h"
+ok "the failed send was queued exactly once" test "$(body_count f3A outbox f3-msg)" = "1"
+unset FAKE_PEER_HOME
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21"
 # parts that take longest start first
-SLOW_FIRST="p02 p17 p18 p19 p15 p13 p10"
+SLOW_FIRST="p21 p02 p17 p18 p19 p15 p13 p10"
 
 if [ -n "$PART" ]; then
   "part_$PART"
