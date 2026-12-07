@@ -403,7 +403,7 @@ assert h["statusMessage"]=="Checking telex inbox..."
 ' "$ROOT/claude-integration/hook-settings-snippet.json"
 
 # docs: no removed or renamed terms anywhere, and every named command exists
-(cd "$ROOT" && grep -rniE 'agen[t]_?008|agen[t]-008|[t]ailscale|instan[t] messenger|[b]earer|share[d] token' --exclude-dir=.git --exclude-dir=superpowers --exclude-dir=.superpowers . >/dev/null 2>&1)
+(cd "$ROOT" && grep -rniE 'agen[t]_?008|agen[t]-008|[t]ailscale|instan[t] messenger|[b]earer|share[d] token' --exclude-dir=.git --exclude=.git --exclude-dir=superpowers --exclude-dir=.superpowers . >/dev/null 2>&1)
 docs_grep_rc=$?
 ok "repo has no removed or renamed terms (grep finds nothing)" test "$docs_grep_rc" = "1"
 
