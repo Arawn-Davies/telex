@@ -697,13 +697,11 @@ ok "partial line: --json leaves the cursor before it" test "$(cat "$T/hwB/state"
 for m in hwA hwB; do printf 'dy":"IMPORTANT"}\n' >>"$T/$m/inbox.jsonl"; done
 ok "completed line: recv shows the message" grep -q 'IMPORTANT' <<<"$(tx hwA recv 2>&1)"
 ok "completed line: recv --json shows the message" grep -q 'IMPORTANT' <<<"$(tx hwB recv --json 2>&1)"
-ruby -e 'f = File.open(ARGV[0], "a"); f.flock(File::LOCK_EX); File.write(ARGV[1], "locked"); sleep 3' "$T/hwA/inbox.jsonl" "$T/hw.locked" &
+ruby -e 'f = File.open(ARGV[0], "a"); f.flock(File::LOCK_EX); File.write(ARGV[1], "locked"); sleep 2; f.write(%({"id":"hwL","from":"x","at":"t","received_at":"t","type":"message","body":"WRITTEN-UNDER-LOCK"}\n)); f.flush; f.flock(File::LOCK_UN)' "$T/hwA/inbox.jsonl" "$T/hw.locked" &
 hw_wait=0; while [ ! -f "$T/hw.locked" ] && [ "$hw_wait" -lt 100 ]; do sleep 0.1; hw_wait=$((hw_wait + 1)); done
-hw_t0=$(date +%s)
-tx hwA recv --all >/dev/null 2>&1
-hw_el=$(( $(date +%s) - hw_t0 ))
+hw_out="$(tx hwA recv --all 2>&1)"
 wait
-ok "recv waits for ingest's exclusive lock" test "$hw_el" -ge 2
+ok "recv waits for ingest's exclusive lock (sees the line written under it)" grep -q 'WRITTEN-UNDER-LOCK' <<<"$hw_out"
 
 # round 1: only unreadable new lines count as nothing new
 fresh_machine unA >/dev/null
@@ -847,6 +845,88 @@ tx cvC init --peer user@host --name cvc >/dev/null 2>&1
 ok "send --to 'user@host ' equals the configured peer (flushes the outbox first)" env FAKE_PEER_HOME="$T/cvC" FAKE_SSH_MODE=deliver TELEX_HOME="$T/cvB" TELEX_SSH="$ROOT/test/fake_ssh" "$ROOT/bin/telex" send --to "user@host " "trim-new"
 ok "trimmed --to flushed the queued message and sent the new one" test "$(inbox_lines cvC)" = "2"
 ok "trimmed --to left the outbox empty" test "$(outbox_lines cvB)" = "0"
+
+# round 2
+# N1: a FIFO at the patch name must not hang recv
+fresh_machine fiA >/dev/null
+tx fiA init --peer user@host --name fia >/dev/null 2>&1
+mkdir -p "$T/fiA/out"
+mkfifo "$T/fiA/out/fifo1.patch"
+printf '%s' '{"id":"fifo1","type":"patch","body":"FIFOCASE\n"}' | tx fiA ingest >/dev/null 2>&1
+tx fiA recv --save-patches "$T/fiA/out" >"$T/fiA.out" 2>&1 &
+fi_pid=$!
+fi_i=0; while kill -0 "$fi_pid" 2>/dev/null && [ "$fi_i" -lt 100 ]; do sleep 0.1; fi_i=$((fi_i + 1)); done
+if kill -0 "$fi_pid" 2>/dev/null; then
+  pkill -KILL -P "$fi_pid" 2>/dev/null; kill -KILL "$fi_pid" 2>/dev/null
+  FAIL=$((FAIL + 1)); echo "FAIL recv --save-patches hung on a FIFO at the patch name (killed after 10 s)"
+else
+  wait "$fi_pid"; fi_rc=$?
+  PASS=$((PASS + 1)); echo "ok   recv --save-patches does not hang on a FIFO"
+  ok "FIFO case exits 0" test "$fi_rc" = "0"
+fi
+ok "FIFO case: patch saved as -2" test "$(cat "$T/fiA/out/fifo1-2.patch" 2>/dev/null)" = "FIFOCASE"
+ok "FIFO case: cursor advanced" test "$(cat "$T/fiA/state")" = "1"
+
+# N2: init rejects a blank --remote-cmd and writes nothing
+fresh_machine rcA >/dev/null
+tx rcA init --peer user@host --name rca >/dev/null 2>&1
+rc_before="$(cksum <"$T/rcA/config.json")"
+for rv in "" "   "; do
+  rc_err="$(tx rcA init --peer other@host --remote-cmd "$rv" 2>&1 >/dev/null)"
+  rc_rc=$?
+  ok "init --remote-cmd '$rv' exits 1" test "$rc_rc" = "1"
+  ok "init --remote-cmd '$rv' names the option on one line" test "$(grep -c '^telex: .*--remote-cmd' <<<"$rc_err")" = "1" -a "$(grep -c '' <<<"$rc_err")" = "1"
+done
+ok "failed init leaves the existing config untouched" test "$(cksum <"$T/rcA/config.json")" = "$rc_before"
+fresh_machine rcB >/dev/null
+fails "failed init on a fresh dir" tx rcB init --peer user@host --remote-cmd ""
+fails "failed init writes no config" test -f "$T/rcB/config.json"
+
+# N3: a torn inbox tail does not swallow the next message
+fresh_machine tnA >/dev/null
+tx tnA init --peer user@host --name tna >/dev/null 2>&1
+printf '{"id":"torn","from":"x","bo' >>"$T/tnA/inbox.jsonl"
+printf '%s' '{"id":"tn1","from":"x","body":"AFTER-TORN"}' | tx tnA ingest >/dev/null 2>&1
+tn_all="$(tx tnA recv --all 2>&1)"
+ok "message ingested after a torn tail is shown" grep -q 'AFTER-TORN' <<<"$tn_all"
+ok "the torn fragment is reported unreadable once" test "$(grep -c 'skipping unreadable inbox line' <<<"$tn_all")" = "1"
+
+# N4: recv argument gaps
+fresh_machine raA >/dev/null
+tx raA init --peer user@host --name raa >/dev/null 2>&1
+for sa in "" "   "; do
+  ra_err="$(cd "$T/raA" && TELEX_HOME="$T/raA" "$ROOT/bin/telex" recv --save-patches "$sa" 2>&1 >/dev/null)"
+  ok "recv --save-patches '$sa' dies with the directory message" grep -qxF 'telex: --save-patches needs a directory argument' <<<"$ra_err"
+done
+ra_err="$(tx raA recv foo bar 2>&1 >/dev/null)"
+ok "recv with positional arguments dies" grep -qxF 'telex: recv takes no arguments (got: foo bar)' <<<"$ra_err"
+printf '%s' '{"id":"ra1","type":"patch","body":"EQFORM\n"}' | tx raA ingest >/dev/null 2>&1
+ok "recv --save-patches=DIR works" tx raA recv --save-patches="$T/raA/eq"
+ok "recv --save-patches=DIR saved the patch" test "$(cat "$T/raA/eq/ra1.patch" 2>/dev/null)" = "EQFORM"
+fails "recv --save-patches= (empty) dies" tx raA recv --save-patches=
+touch "$T/raA/afile"
+ra_err="$(tx raA recv --save-patches "$T/raA/afile/sub" 2>&1 >/dev/null)"
+ok "uncreatable save dir is a one-line die" test "$(grep -c '' <<<"$ra_err")" = "1" -a "$(grep -c '^telex: ' <<<"$ra_err")" = "1"
+ok "watch still works" tx raA watch
+
+# N5: unreadable inbox
+if [ "$(id -u)" != "0" ]; then
+  fresh_machine ioA >/dev/null
+  tx ioA init --peer user@host --name ioa >/dev/null 2>&1
+  chmod 000 "$T/ioA/inbox.jsonl"
+  io_err="$(tx ioA recv 2>&1 >/dev/null)"
+  io_rc=$?
+  chmod 600 "$T/ioA/inbox.jsonl"
+  ok "unreadable inbox: recv exits 1" test "$io_rc" = "1"
+  ok "unreadable inbox: one-line cannot read message" test "$(grep -c '^telex: cannot read inbox ' <<<"$io_err")" = "1" -a "$(grep -c '' <<<"$io_err")" = "1"
+  fresh_machine ioB >/dev/null
+  tx ioB init --peer user@host --name iob >/dev/null 2>&1
+  printf '%s' '{"id":"io1","from":"x","body":"POST-CHMOD"}' >"$T/io1.json"
+  { wait_for "$T/ioB.out" 'telex chat: talking to'; chmod 000 "$T/ioB/inbox.jsonl"; sleep 2.5; chmod 600 "$T/ioB/inbox.jsonl"; ingest_in ioB "$T/io1.json" >/dev/null 2>&1; wait_for "$T/ioB.out" 'x: POST-CHMOD'; echo /quit; } | tx ioB chat >"$T/ioB.out" 2>&1
+  chmod 600 "$T/ioB/inbox.jsonl"
+  ok "chat tailer survives an unreadable inbox and shows the next message" grep -qF 'x: POST-CHMOD' "$T/ioB.out"
+  fails "chat tailer prints no backtrace for an unreadable inbox" grep -qE '\.rb:[0-9]|Errno' "$T/ioB.out"
+fi
 
 # ---- summary ---------------------------------------------------------------
 

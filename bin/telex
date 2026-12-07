@@ -116,7 +116,11 @@ def cmd_init(args)
   die "--peer must not be empty" if opts[:peer].empty?
   die "invalid --peer '#{opts[:peer]}' (must not start with '-')" if opts[:peer].start_with?("-")
 
-  save_config("peer" => opts[:peer], "name" => opts[:name], "remote_cmd" => opts[:remote_cmd], "ssh_opts" => opts[:ssh_opts])
+  cfg = { "peer" => opts[:peer], "name" => opts[:name], "remote_cmd" => opts[:remote_cmd], "ssh_opts" => opts[:ssh_opts] }
+  if (problem = config_problem(cfg))
+    die "invalid option: #{problem.sub(/\A\w+/) { |k| "--#{k.tr("_", "-")}" }}"
+  end
+  save_config(cfg)
   [INBOX_FILE, OUTBOX_FILE, STATE_FILE].each { |f| File.open(f, "a", 0o600) {} }
   File.chmod(0o700, CONFIG_DIR)
   [CONFIG_FILE, INBOX_FILE, OUTBOX_FILE, STATE_FILE, OUTBOX_LOCK].each { |f| File.chmod(0o600, f) if File.exist?(f) }
@@ -175,6 +179,14 @@ def cmd_ingest(_args)
     end
     f.seek(0, IO::SEEK_END)
     unless duplicate
+      # a previous ingest that died mid-write leaves a torn last line: end it
+      # first so this message is not appended onto it
+      if f.size.positive?
+        f.seek(-1, IO::SEEK_END)
+        torn = f.read(1) != "\n"
+        f.seek(0, IO::SEEK_END)
+        f.write("\n") if torn
+      end
       f.write("#{envelope.to_json}\n")
       f.flush
     end
@@ -433,8 +445,13 @@ def patch_basename(envelope)
   "#{safe[0, 64]}-#{Digest::SHA256.hexdigest(id)[0, 12]}"
 end
 
+# Only ever opens a regular file: lstat first (a FIFO would block the open),
+# NONBLOCK in case the entry is swapped in between, and the opened handle is
+# checked again.
 def same_regular_file?(path, body)
-  File.open(path, File::RDONLY | File::NOFOLLOW) do |f|
+  return false unless File.lstat(path).file?
+
+  File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |f|
     f.binmode
     f.stat.file? && f.read == body.b
   end
@@ -472,24 +489,44 @@ def read_inbox_lines
   lines.select { |l| l.end_with?("\n") }
 end
 
+def read_inbox_lines_or_die
+  read_inbox_lines
+rescue SystemCallError => e
+  die "cannot read inbox #{INBOX_FILE}: #{e.message}"
+end
+
 def cmd_recv(args)
   load_config # just to give a clean error if uninitialized
   show_all = false
   as_json = false
   save_dir = nil
   save_given = false
+  # --save-patches=DIR: take the value here (optparse's exact mode rejects it)
+  args = args.reject do |a|
+    next false unless a.start_with?("--save-patches=")
+
+    save_given = true
+    save_dir = a.split("=", 2)[1]
+    true
+  end
   OptionParser.new do |o|
     o.require_exact = true
     o.on("--all") { show_all = true }
     o.on("--json") { as_json = true }
     o.on("--save-patches [DIR]") { |v| save_given = true; save_dir = v }
   end.parse!(args)
+  die "recv takes no arguments (got: #{args.join(" ")})" unless args.empty?
+
   if save_given
-    die "--save-patches needs a directory argument" if save_dir.nil? || save_dir.start_with?("-")
-    FileUtils.mkdir_p(save_dir)
+    die "--save-patches needs a directory argument" if save_dir.nil? || save_dir.strip.empty? || save_dir.start_with?("-")
+    begin
+      FileUtils.mkdir_p(save_dir)
+    rescue SystemCallError => e
+      die "cannot create #{save_dir}: #{e.message}"
+    end
   end
 
-  lines = read_inbox_lines
+  lines = read_inbox_lines_or_die
   start = show_all ? 0 : cursor_get
   new_lines = lines[start..] || []
 
@@ -552,12 +589,16 @@ def cmd_chat(_args)
   cfg = load_config
   peer = cfg["peer"]
   stop = false
-  last_size = read_inbox_lines.size
+  last_size = read_inbox_lines_or_die.size
   puts "telex chat: talking to #{peer} as '#{cfg["name"]}'. /quit to exit."
   tailer = Thread.new do
     until stop
       sleep 1
-      lines = read_inbox_lines
+      lines = begin
+        read_inbox_lines
+      rescue SystemCallError
+        next # unreadable right now: skip this poll
+      end
       next unless lines.size > last_size
 
       lines[last_size..].each do |line|
