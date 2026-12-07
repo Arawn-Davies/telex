@@ -208,6 +208,65 @@ def cmd_serve(args)
   end
 end
 
+# --- ingest -----------------------------------------------------------------
+# Receiving end of delivery: reads one JSON envelope on stdin, de-dupes by id
+# and appends to the inbox under one exclusive lock. Needs no config.
+
+MAX_ENVELOPE_BYTES = 8 * 1024 * 1024
+
+def normalise_envelope(payload)
+  body = payload["body"]
+  {
+    "id" => payload["id"] || SecureRandom.uuid,
+    "from" => payload["from"] || "unknown",
+    "at" => payload["at"] || Time.now.utc.iso8601,
+    "received_at" => Time.now.utc.iso8601,
+    "type" => TYPES.include?(payload["type"]) ? payload["type"] : "message",
+    "body" => body,
+  }
+end
+
+def cmd_ingest(_args)
+  raw = $stdin.binmode.read(MAX_ENVELOPE_BYTES + 1) || ""
+  die "envelope exceeds #{MAX_ENVELOPE_BYTES} bytes" if raw.bytesize > MAX_ENVELOPE_BYTES
+  raw.force_encoding(Encoding::UTF_8)
+  die "envelope is not valid UTF-8" unless raw.valid_encoding?
+
+  payload =
+    begin
+      JSON.parse(raw)
+    rescue JSON::ParserError => e
+      die "malformed JSON envelope: #{e.message[0, 80]}"
+    end
+  die "envelope must be a JSON object" unless payload.is_a?(Hash)
+  die "envelope has an empty body" unless payload["body"].is_a?(String) && !payload["body"].strip.empty?
+
+  envelope = normalise_envelope(payload)
+  id = envelope["id"]
+  duplicate = false
+
+  FileUtils.mkdir_p(CONFIG_DIR)
+  File.open(INBOX_FILE, File::RDWR | File::CREAT | File::APPEND, 0o600) do |f|
+    f.flock(File::LOCK_EX)
+    f.rewind
+    f.each_line do |line|
+      if (JSON.parse(line)["id"] rescue nil) == id
+        duplicate = true
+        break
+      end
+    end
+    f.seek(0, IO::SEEK_END)
+    unless duplicate
+      f.write("#{envelope.to_json}\n")
+      f.flush
+    end
+  end
+
+  ack = { "ok" => true, "id" => id }
+  ack["duplicate"] = true if duplicate
+  puts ack.to_json
+end
+
 # --- delivery (shared by send / flush / watch) -------------------------------
 
 def deliver(envelope, peer, token)
@@ -496,6 +555,7 @@ def main
   case cmd
   when "init" then cmd_init(ARGV)
   when "serve" then cmd_serve(ARGV)
+  when "ingest" then cmd_ingest(ARGV)
   when "send" then cmd_send(ARGV)
   when "flush" then cmd_flush(ARGV)
   when "outbox" then cmd_outbox(ARGV)

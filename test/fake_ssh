@@ -16,6 +16,15 @@ if [ -n "${FAKE_SSH_LOG:-}" ]; then
 fi
 
 case "${FAKE_SSH_MODE:-deliver}" in
+  deliver | drop-after)
+    if [ -z "${FAKE_PEER_HOME:-}" ]; then
+      echo "fake_ssh: FAKE_PEER_HOME is not set" >&2
+      exit 2
+    fi
+    ;;
+esac
+
+case "${FAKE_SSH_MODE:-deliver}" in
   deliver)
     TELEX_HOME="${FAKE_PEER_HOME:-}" "$TELEX_BIN" ingest
     exit $?
