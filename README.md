@@ -163,7 +163,8 @@ telex send --type prompt "Please verify the cited lines"
 ```
 
 Types are `message` (default), `patch` and `prompt`. An unknown type is
-stored as `message` on arrival. `--to TARGET` overrides the configured peer
+stored as `message` on arrival. `chat` is the type `telex chat` sets; `--type
+chat` is accepted and delivers a message labelled `chat`, nothing more. `--to TARGET` overrides the configured peer
 for one send; the outbox only holds messages for the configured peer, so a send
 to a different target does not flush the outbox and, if delivery fails, is not
 queued (it exits 1). A message whose JSON envelope is over 8 MiB (8388608 bytes,
@@ -189,8 +190,10 @@ telex recv                          # only messages since you last checked
 telex recv --all                    # replay everything
 telex recv --json                   # one JSON object per message
 telex recv --save-patches DIR       # also write patch messages to DIR/<id>.patch
-                                    # (other characters in the id become _; if two ids
-                                    # map to one name, later ones get -2, -3, ...)
+                                    # (other characters in the id become _; ids over 64
+                                    # chars are cut and get a hash suffix; if two ids map
+                                    # to one name, later ones get -2, -3, ...; symlinks
+                                    # are never followed)
 ```
 
 In the human-readable output of `recv`, `chat` and `outbox`, control characters
@@ -213,7 +216,8 @@ without touching the cursor that `recv` and `watch` use.
 
 ## Delivery semantics
 
-Each message gets a unique id. Delivery is at-least-once and ordered, and
+Each message gets a unique id. Delivery is at-least-once and ordered (an unreadable outbox line is skipped
+with a warning and stays in the file), and
 `ingest` de-dupes by id under an exclusive lock, so a retry after a lost
 acknowledgement never lands twice.
 
@@ -231,6 +235,8 @@ The envelope travels on stdin only, never in the argument list. Outcomes:
 | exit 255, 30 s deadline (ssh is killed), ssh not runnable | unreachable: queued in the outbox, retried later |
 | exit 127                                         | aborts with a hint to set `remote_cmd`; `send` does not queue |
 | any other exit                                   | queued, with a warning showing the first line of the peer's stderr |
+
+With `send --to <other target>` nothing is ever queued: a failed delivery exits 1.
 
 `flush` and `watch` deliver queued messages in order and stop at the first
 one that fails.
@@ -302,7 +308,8 @@ The hook runs `python3 "$HOME/telex/bin/telex_hook.py"`, which runs
   has no rbenv `PATH`. Use the `PATH=$HOME/.rbenv/shims:$PATH` prefix shown
   in the key setup section.
 - **`ingest failed (exit 1): ...` warning**: the peer rejected the envelope
-  (for example a malformed envelope from another sender). The message was queued. `flush` and `watch`
+  (for example the peer's inbox cannot be written). The message was queued (unless
+  `--to` named another target, in which case nothing is queued). `flush` and `watch`
   stop at the first message that fails, so a queued message the peer keeps
   rejecting stays at the head of the outbox and holds back everything behind
   it until you remove that line from `~/.telex/outbox.jsonl` by hand. (`send`

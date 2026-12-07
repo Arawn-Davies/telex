@@ -631,6 +631,8 @@ USAGE = <<~TXT
         envelope exceeds 8 MiB (8388608 bytes, the peer's limit) is refused
         up front and is neither sent nor queued; so is a body that is not
         valid UTF-8 (telex carries text only).
+        --type chat is accepted but only labels the message; `telex chat`
+        is what sets it.
         --to TARGET overrides the configured peer for one send; such a send
         does not flush the outbox, and if it fails it is not queued (exit 1).
 
