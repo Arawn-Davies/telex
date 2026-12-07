@@ -232,6 +232,9 @@ and duplicate messages both exit 0; malformed input exits 1.
 
 ## Files
 
+The directory is created mode 0700 and every file in it mode 0600, whatever the
+umask; `init` tightens an existing directory and files to match.
+
 | Path                          | What                                              |
 |-------------------------------|---------------------------------------------------|
 | `~/.telex/config.json`        | your name, peer ssh target, remote command, ssh options |

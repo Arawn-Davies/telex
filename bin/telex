@@ -50,9 +50,15 @@ rescue JSON::ParserError, EncodingError
   nil
 end
 
+# The config dir holds messages: 0700 for the dir, 0600 for every file in it,
+# whatever the umask.
+def ensure_config_dir
+  FileUtils.mkdir_p(CONFIG_DIR, mode: 0o700)
+end
+
 def save_config(cfg)
-  FileUtils.mkdir_p(CONFIG_DIR)
-  File.write(CONFIG_FILE, JSON.pretty_generate(cfg))
+  ensure_config_dir
+  File.write(CONFIG_FILE, JSON.pretty_generate(cfg), perm: 0o600)
 end
 
 def default_name
@@ -75,9 +81,9 @@ def cmd_init(args)
   die "invalid --peer '#{opts[:peer]}' (must not start with '-')" if opts[:peer].start_with?("-")
 
   save_config("peer" => opts[:peer], "name" => opts[:name], "remote_cmd" => opts[:remote_cmd], "ssh_opts" => opts[:ssh_opts])
-  FileUtils.touch(INBOX_FILE) unless File.exist?(INBOX_FILE)
-  FileUtils.touch(OUTBOX_FILE) unless File.exist?(OUTBOX_FILE)
-  FileUtils.touch(STATE_FILE) unless File.exist?(STATE_FILE)
+  [INBOX_FILE, OUTBOX_FILE, STATE_FILE].each { |f| File.open(f, "a", 0o600) {} }
+  File.chmod(0o700, CONFIG_DIR)
+  [CONFIG_FILE, INBOX_FILE, OUTBOX_FILE, STATE_FILE, OUTBOX_LOCK].each { |f| File.chmod(0o600, f) if File.exist?(f) }
 
   puts "telex initialized: name=#{opts[:name]} peer=#{opts[:peer]}"
 end
@@ -119,7 +125,7 @@ def cmd_ingest(_args)
   id = envelope["id"]
   duplicate = false
 
-  FileUtils.mkdir_p(CONFIG_DIR)
+  ensure_config_dir
   File.open(INBOX_FILE, File::RDWR | File::CREAT | File::APPEND, 0o600) do |f|
     f.flock(File::LOCK_EX)
     f.rewind
@@ -223,7 +229,7 @@ OUTBOX_LOCK = File.join(CONFIG_DIR, "outbox.lock")
 # Runs the block holding an exclusive lock on outbox.lock. Never call this
 # around an ssh attempt: the lock only guards short reads and writes.
 def with_outbox_lock
-  FileUtils.mkdir_p(CONFIG_DIR)
+  ensure_config_dir
   File.open(OUTBOX_LOCK, File::RDWR | File::CREAT, 0o600) do |lock|
     lock.flock(File::LOCK_EX)
     yield
@@ -232,7 +238,7 @@ end
 
 def queue_outbox(envelope)
   with_outbox_lock do
-    File.open(OUTBOX_FILE, "a") { |f| f.puts(envelope.to_json) }
+    File.open(OUTBOX_FILE, "a", 0o600) { |f| f.puts(envelope.to_json) }
   end
 end
 
@@ -268,7 +274,7 @@ def flush_outbox(cfg, quiet: false)
       !id.nil? && delivered_ids.include?(id)
     end
     tmp = "#{OUTBOX_FILE}.#{Process.pid}.tmp"
-    File.write(tmp, keep.join)
+    File.write(tmp, keep.join, perm: 0o600)
     File.rename(tmp, OUTBOX_FILE)
   end
   delivered_ids.size
@@ -366,8 +372,8 @@ def cursor_get
 end
 
 def cursor_set(n)
-  FileUtils.mkdir_p(CONFIG_DIR)
-  File.write(STATE_FILE, n.to_s)
+  ensure_config_dir
+  File.write(STATE_FILE, n.to_s, perm: 0o600)
 end
 
 def cmd_recv(args)

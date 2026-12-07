@@ -497,6 +497,42 @@ mkdir -p "$T/emptyhome/h" "$T/emptyhome/cwd"
 ok "empty TELEX_HOME falls back to ~/.telex" test -f "$T/emptyhome/h/.telex/config.json"
 fails "empty TELEX_HOME does not write into the cwd" test -e "$T/emptyhome/cwd/config.json"
 
+# permissions: dir 0700, files 0600, whatever the umask
+mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+mode_is() { test "$(mode_of "$2")" = "$1"; }
+fresh_machine pmPeer >/dev/null
+tx pmPeer init --peer user@host --name pmp >/dev/null 2>&1
+(umask 022; tx pmA/home init --peer user@host --name pma >/dev/null 2>&1)
+(umask 022; FAKE_SSH_MODE=down tx pmA/home send "perm-queued" >/dev/null 2>&1)
+ok "init creates the config dir 0700" mode_is 700 "$T/pmA/home"
+for f in config.json inbox.jsonl outbox.jsonl state outbox.lock; do
+  ok "init/send creates $f 0600" mode_is 600 "$T/pmA/home/$f"
+done
+(umask 022; FAKE_PEER_HOME="$T/pmPeer" tx pmA/home flush >/dev/null 2>&1)
+ok "flush leaves outbox.jsonl 0600 after the rewrite" mode_is 600 "$T/pmA/home/outbox.jsonl"
+fails "flush leaves no outbox temp file" ls "$T"/pmA/home/outbox.jsonl.*
+rm -f "$T/pmA/home/state"
+printf '%s' '{"id":"pm1","from":"x","body":"hi"}' | tx pmA/home ingest >/dev/null 2>&1
+(umask 022; tx pmA/home recv >/dev/null 2>&1)
+ok "recv creates the state file 0600" mode_is 600 "$T/pmA/home/state"
+
+(umask 022; printf '%s' '{"id":"pm2","body":"hi"}' | tx pmB/ingestonly ingest >/dev/null 2>&1)
+ok "ingest creates a new config dir 0700" mode_is 700 "$T/pmB/ingestonly"
+ok "ingest creates inbox.jsonl 0600" mode_is 600 "$T/pmB/ingestonly/inbox.jsonl"
+
+mkdir -p "$T/pmC"
+chmod 755 "$T/pmC"
+for f in config.json inbox.jsonl outbox.jsonl state outbox.lock; do : >"$T/pmC/$f"; chmod 644 "$T/pmC/$f"; done
+(umask 022; tx pmC init --peer user@host --name pmc >/dev/null 2>&1)
+ok "init tightens an existing config dir to 0700" mode_is 700 "$T/pmC"
+for f in config.json inbox.jsonl outbox.jsonl state outbox.lock; do
+  ok "init tightens existing $f to 0600" mode_is 600 "$T/pmC/$f"
+done
+
+printf '%s' '{"id":"pm3","type":"patch","from":"x","body":"diff --git a/x b/x\n+P\n"}' | tx pmC ingest >/dev/null 2>&1
+(umask 022; tx pmC recv --save-patches "$T/pmC/patches" >/dev/null 2>&1)
+ok "saved patch files keep the default mode (0644 under umask 022)" mode_is 644 "$T/pmC/patches/pm3.patch"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"
