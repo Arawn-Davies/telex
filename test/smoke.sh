@@ -2980,11 +2980,16 @@ ok "[wait] printed nothing meanwhile" test -z "$wt_out"
 kill "$wt_holder" 2>/dev/null; wait "$wt_holder" 2>/dev/null
 ok "[wait] shows the message once the lock is free" grep -q 'wait-five' <<<"$(tx wtA wait --timeout 5 2>&1)"
 
-# closed stdout: exit 1 and the message stays unread
+# a reader that has gone away (broken pipe): exit 1, quiet, and the message
+# stays unread. `true` has exited long before the message arrives.
+{ tx wtA wait --timeout 20 2>"$T/wt.pipe.err"; echo $? >"$T/wt.pipe.rc"; } | true &
+wt_pp=$!
+sleep 0.5
 wt_env wt6 wait-six
 ingest_in wtA "$T/wt6.json" >/dev/null
-tx wtA wait --timeout 5 >&- 2>/dev/null; wt_rc=$?
-ok "[wait] exits 1 when stdout is closed" test "$wt_rc" = "1"
+wait "$wt_pp" 2>/dev/null
+ok "[wait] exits 1 when nothing reads its output any more" test "$(cat "$T/wt.pipe.rc" 2>/dev/null)" = "1"
+ok "[wait] is quiet about it" test ! -s "$T/wt.pipe.err"
 ok "[wait] leaves the message unread then" grep -q 'wait-six' <<<"$(tx wtA recv 2>&1)"
 
 # TERM while blocking: dies by the signal, no backtrace
