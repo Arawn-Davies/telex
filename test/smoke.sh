@@ -465,6 +465,18 @@ fails "non-object config has no backtrace" grep -qE '\.rb:[0-9]' <<<"$cfg_err"
 printf 'garbage' >"$T/cfgA/config.json"
 ok "unparseable config gives the re-run-init message" grep -qF 'is not valid JSON — re-run telex init' <<<"$(tx cfgA flush 2>&1 >/dev/null)"
 
+# option parse errors die cleanly
+fresh_machine opA >/dev/null
+tx opA init --peer user@host --name opa >/dev/null 2>&1
+for case_args in "send --bogus hi" "init --peer" "send --type nope hi" "send --to"; do
+  # shellcheck disable=SC2086
+  op_err="$(tx opA $case_args 2>&1 >/dev/null)"
+  op_rc=$?
+  ok "'telex $case_args' exits 1" test "$op_rc" = "1"
+  ok "'telex $case_args' prints one telex: line" test "$(grep -c '' <<<"$op_err")" = "1" -a "$(grep -c '^telex: ' <<<"$op_err")" = "1"
+  fails "'telex $case_args' has no backtrace" grep -qE '\.rb:[0-9]|OptionParser' <<<"$op_err"
+done
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"

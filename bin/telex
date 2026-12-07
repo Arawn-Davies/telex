@@ -555,6 +555,8 @@ def main
   else
     die "unknown command '#{cmd}' — run: telex help"
   end
+rescue OptionParser::ParseError => e
+  die e.message
 end
 
 main
