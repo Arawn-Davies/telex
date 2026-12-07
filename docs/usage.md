@@ -109,11 +109,14 @@ polling prompts.
 ```
 telex wait                 # block until something arrives
 telex wait --json          # same, one JSON object per message
-telex wait --timeout 60    # give up after 60 s: exit 2, nothing printed
+telex wait --timeout 60    # give up after 60 s: exit 2, nothing on stdout
 ```
 
 `wait`, `recv` and the hook share one read cursor, so each message is shown
-once, by whichever sees it first.
+once, by whichever sees it first. `wait` never queues behind another telex
+process that is in the middle of a `recv`: it looks again half a second later,
+so `--timeout` holds. Any exit status other than 0 and 2 is an error; an agent
+should report it and not start `wait` again.
 
 **Poll pass.** `telex watch` is one poll pass: it
 flushes the outbox (skipped when another telex process is already flushing),

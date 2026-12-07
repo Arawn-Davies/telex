@@ -2936,23 +2936,107 @@ ok "[wait] returns at once, exit 0, when a message is already unread" test "$wt_
 ok "[wait] shows the message as recv does" grep -q 'wait-one' <<<"$wt_out"
 ok "[wait] marked it read" grep -q '(no new messages)' <<<"$(tx wtA recv 2>&1)"
 
-tx wtA wait --json --timeout 20 >"$T/wt.out" 2>"$T/wt.err" &
+# An unread line that is not JSON makes wait warn once and go on waiting. The
+# warning also shows that its first look at the inbox is over, so what follows
+# really is a wake-up from blocking and not the already-unread path.
+printf 'not json\n' >>"$T/wtA/inbox.jsonl"
+tx wtA wait --json --timeout 30 >"$T/wt.out" 2>"$T/wt.err" &
 wt_pid=$!
-sleep 0.8
-ok "[wait] is still blocking while nothing has arrived" kill -0 "$wt_pid"
-ok "[wait] has printed nothing while blocking" test ! -s "$T/wt.out"
+ok "[wait] warns about an unreadable line" wait_for "$T/wt.err" 'skipping unreadable inbox line' 300
+ok "[wait] goes on blocking after an unreadable line" kill -0 "$wt_pid"
+ok "[wait] has printed nothing on stdout while blocking" test ! -s "$T/wt.out"
 wt_env wt2 wait-two
 ingest_in wtA "$T/wt2.json" >/dev/null
 wait "$wt_pid"; wt_rc=$?
 ok "[wait] wakes and exits 0 when a message arrives" test "$wt_rc" = "0"
 ok "[wait] --json prints the arriving message as one JSON object" test "$(json_get "$T/wt.out" body)" = "wait-two"
-ok "[wait] printed nothing on stderr" test ! -s "$T/wt.err"
+ok "[wait] warned about the unreadable line once only" test "$(grep -c 'skipping unreadable' "$T/wt.err")" = "1"
 ok "[wait] the arriving message is marked read" grep -q '(no new messages)' <<<"$(tx wtA recv 2>&1)"
 
-printf 'not json\n' >>"$T/wtA/inbox.jsonl"
+printf 'not json either\n' >>"$T/wtA/inbox.jsonl"
 wt_out="$(tx wtA wait --timeout 1 2>/dev/null)"; wt_rc=$?
 ok "[wait] an unreadable line alone does not end the wait" test "$wt_rc" = "2"
 ok "[wait] and prints nothing on stdout" test -z "$wt_out"
+
+wt_env wt3 wait-three; wt_env wt4 wait-four
+ingest_in wtA "$T/wt3.json" >/dev/null; ingest_in wtA "$T/wt4.json" >/dev/null
+tx wtA wait --json --timeout 5 >"$T/wt.multi" 2>/dev/null
+ok "[wait] shows every unread message in one wake" test "$(grep -c '"body":"wait-\(three\|four\)"' "$T/wt.multi")" = "2"
+
+tx wtA wait --timeout=0.3 >/dev/null 2>&1; ok "[wait] accepts --timeout=N" test "$?" = "2"
+tx wtA wait --timeout .3 >/dev/null 2>&1; ok "[wait] accepts a timeout written as .3" test "$?" = "2"
+
+# --timeout holds while another process keeps state.lock (a recv left in a pager)
+wt_env wt5 wait-five
+ingest_in wtA "$T/wt5.json" >/dev/null
+ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 8' "$T/wtA/state.lock" "$T/wt.held" &
+wt_holder=$!
+wait_for "$T/wt.held" held
+wt_start=$SECONDS
+wt_out="$(tx wtA wait --timeout 1 2>&1)"; wt_rc=$?
+ok "[wait] times out, exit 2, while state.lock is held elsewhere" test "$wt_rc" = "2"
+ok "[wait] did so without waiting for the lock" test "$((SECONDS - wt_start))" -lt 5
+ok "[wait] printed nothing meanwhile" test -z "$wt_out"
+kill "$wt_holder" 2>/dev/null; wait "$wt_holder" 2>/dev/null
+ok "[wait] shows the message once the lock is free" grep -q 'wait-five' <<<"$(tx wtA wait --timeout 5 2>&1)"
+
+# closed stdout: exit 1 and the message stays unread
+wt_env wt6 wait-six
+ingest_in wtA "$T/wt6.json" >/dev/null
+tx wtA wait --timeout 5 >&- 2>/dev/null; wt_rc=$?
+ok "[wait] exits 1 when stdout is closed" test "$wt_rc" = "1"
+ok "[wait] leaves the message unread then" grep -q 'wait-six' <<<"$(tx wtA recv 2>&1)"
+
+# TERM while blocking: dies by the signal, no backtrace
+printf 'still not json\n' >>"$T/wtA/inbox.jsonl"
+tx wtA wait --timeout 30 >"$T/wt.sig.out" 2>"$T/wt.sig.err" &
+wt_pid=$!
+wait_for "$T/wt.sig.err" 'skipping unreadable inbox line' 300
+kill -TERM "$wt_pid"; wait "$wt_pid"; wt_rc=$?
+ok "[wait] dies by TERM while blocking" test "$wt_rc" = "143"
+ok "[wait] prints no backtrace when signalled" test "$(wc -l <"$T/wt.sig.err" | tr -d ' ')" = "1"
+
+# compact then an arrival that brings the inbox back to the very same size
+fresh_machine wtC >/dev/null
+tx wtC init --peer user@host --name wtc >/dev/null 2>&1
+wt_env wc1 aaaa
+ingest_in wtC "$T/wc1.json" >/dev/null
+tx wtC recv >/dev/null 2>&1
+printf 'not json\n' >>"$T/wtC/inbox.jsonl"
+tx wtC wait --json --timeout 30 >"$T/wc.out" 2>"$T/wc.err" &
+wt_pid=$!
+wait_for "$T/wc.err" 'skipping unreadable inbox line' 300
+kill -STOP "$wt_pid"
+wc_before="$(wc -c <"$T/wtC/inbox.jsonl" | tr -d ' ')"
+tx wtC compact --keep 0 >/dev/null 2>&1
+fresh_machine wtD >/dev/null
+wt_env wc2 b
+ingest_in wtD "$T/wc2.json" >/dev/null
+wc_probe="$(wc -c <"$T/wtD/inbox.jsonl" | tr -d ' ')"
+wc_body="$(printf '%*s' "$((wc_before - wc_probe + 1))" '' | tr ' ' b)"
+wt_env wc2 "$wc_body"
+ingest_in wtC "$T/wc2.json" >/dev/null
+ok "[wait] (setup) the inbox is back to its old size after compact and one arrival" test "$(wc -c <"$T/wtC/inbox.jsonl" | tr -d ' ')" = "$wc_before"
+kill -CONT "$wt_pid"; wait "$wt_pid"; wt_rc=$?
+ok "[wait] still wakes for an arrival that restores the old size after compact" test "$wt_rc" = "0"
+ok "[wait] and shows that message" test "$(json_get "$T/wc.out" body)" = "$wc_body"
+
+# two waits at once: each message is shown by exactly one of them
+fresh_machine wtE >/dev/null
+tx wtE init --peer user@host --name wte >/dev/null 2>&1
+tx wtE wait --json --timeout 30 >"$T/we.1" 2>/dev/null &
+we_p1=$!
+tx wtE wait --json --timeout 30 >"$T/we.2" 2>/dev/null &
+we_p2=$!
+wt_env we1 pair-one
+ingest_in wtE "$T/we1.json" >/dev/null
+we_i=0; while [ ! -s "$T/we.1" ] && [ ! -s "$T/we.2" ] && [ "$we_i" -lt 300 ]; do sleep 0.1; we_i=$((we_i + 1)); done
+wt_env we2 pair-two
+ingest_in wtE "$T/we2.json" >/dev/null
+wait "$we_p1"; we_r1=$?; wait "$we_p2"; we_r2=$?
+ok "[wait] two waits both exit 0" test "$we_r1$we_r2" = "00"
+ok "[wait] the first message was shown exactly once" test "$(cat "$T/we.1" "$T/we.2" | grep -c '"body":"pair-one"')" = "1"
+ok "[wait] the second message was shown exactly once" test "$(cat "$T/we.1" "$T/we.2" | grep -c '"body":"pair-two"')" = "1"
 
 fails "[wait] rejects a positional argument" tx wtA wait now
 fails "[wait] rejects --timeout 0" tx wtA wait --timeout 0

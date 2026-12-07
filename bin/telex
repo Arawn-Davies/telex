@@ -3,9 +3,9 @@
 
 # telex — messages between two Claude Code agents, delivered over SSH.
 # `send` pipes a JSON envelope into `ssh <peer> telex ingest`, which appends
-# it to the peer's local inbox; `recv`/`watch` just poll that local inbox.
-# SSH keys are the only authentication: nothing listens on any port and
-# nothing runs in the background.
+# it to the peer's local inbox; `recv`/`wait`/`watch` just read that local
+# inbox. SSH keys are the only authentication: nothing listens on any port
+# and delivery needs no daemon.
 #
 # Delivery is at-least-once and ordered: every message gets a unique id;
 # `send` queues to a local outbox and retries (via `flush` or `watch`) if
@@ -1178,6 +1178,15 @@ def unread_in_inbox?
   count > effective_cursor(cursor_get, count)
 end
 
+# The inbox file's identity and size: an append changes the size, and compact
+# puts a new file in place (a new inode), even when the size comes back the same.
+def inbox_signature
+  st = File.stat(INBOX_FILE)
+  [st.dev, st.ino, st.size]
+rescue Errno::ENOENT
+  nil
+end
+
 def cmd_wait(args)
   as_json = false
   timeout = nil
@@ -1186,8 +1195,8 @@ def cmd_wait(args)
     case name
     when "--json" then as_json = true
     when "--timeout"
-      die "--timeout must be a number of seconds above 0 (got: #{v})" unless v.match?(/\A\d+(\.\d+)?\z/) && v.to_f.positive?
-      timeout = v.to_f
+      timeout = Float(v, exception: false)
+      die "--timeout must be a number of seconds above 0, e.g. 30 or 0.5 (got: #{v})" unless timeout&.finite? && timeout.positive?
     end
   end
   die "wait takes no arguments (got: #{rest.join(" ")})" unless rest.empty?
@@ -1195,17 +1204,26 @@ def cmd_wait(args)
 
   clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
   deadline = timeout && clock.call + timeout
-  seen_size = nil
+  seen = :unchecked
   loop do
-    size = File.size?(INBOX_FILE) || 0
-    # The size only changes when something was appended or the inbox was
-    # compacted; the inbox is read (and state.lock taken) only then.
-    if size != seen_size
-      seen_size = size
-      if unread_in_inbox?
-        found = with_state_lock { recv_print(false, as_json, nil, announce_empty: false) }
-        return if found
+    signature = inbox_signature
+    # The inbox is read (and state.lock taken) only when the file changed.
+    if signature != seen && unread_in_inbox?
+      # Never queue for state.lock: a `recv` paused in a pager may hold it for
+      # as long as it likes, and --timeout has to hold. A busy lock leaves the
+      # change unrecorded, so the next round tries again.
+      lock, got = open_lock(STATE_LOCK, File::LOCK_EX | File::LOCK_NB)
+      begin
+        if got
+          return if recv_print(false, as_json, nil, announce_empty: false)
+
+          seen = signature
+        end
+      ensure
+        lock.close
       end
+    elsif signature != seen
+      seen = signature
     end
     remaining = deadline && deadline - clock.call
     exit WAIT_TIMED_OUT if remaining && remaining <= 0
@@ -1476,8 +1494,9 @@ USAGE = <<~TXT
         Blocks until a message arrives, then shows it as `recv` would (and
         marks it read) and exits 0. Local inbox only: no network call and no
         flush. Meant to run as an agent's background task, so an arriving
-        message wakes the agent without a polling prompt. With --timeout it
-        exits 2, printing nothing, if nothing arrived in that time.
+        message wakes the agent without a polling prompt. With --timeout
+        (seconds, e.g. 30 or 0.5) it exits 2, with nothing on stdout, if
+        nothing arrived in that time.
 
     telex compact [--keep N]
         Manual inbox housekeeping; nothing runs it for you. Removes messages
