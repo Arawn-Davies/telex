@@ -919,6 +919,12 @@ if [ "$(id -u)" != "0" ]; then
   chmod 600 "$T/ioA/inbox.jsonl"
   ok "unreadable inbox: recv exits 1" test "$io_rc" = "1"
   ok "unreadable inbox: one-line cannot read message" test "$(grep -c '^telex: cannot read inbox ' <<<"$io_err")" = "1" -a "$(grep -c '' <<<"$io_err")" = "1"
+  chmod 000 "$T/ioA/inbox.jsonl"
+  io_werr="$(tx ioA watch 2>&1 >/dev/null)"
+  io_wrc=$?
+  chmod 600 "$T/ioA/inbox.jsonl"
+  ok "unreadable inbox: watch exits 1" test "$io_wrc" = "1"
+  ok "unreadable inbox: watch prints the one-line cannot read error" test "$(grep -c '^telex: cannot read inbox ' <<<"$io_werr")" = "1" -a "$(grep -c '' <<<"$io_werr")" = "1"
   fresh_machine ioB >/dev/null
   tx ioB init --peer user@host --name iob >/dev/null 2>&1
   printf '%s' '{"id":"io1","from":"x","body":"POST-CHMOD"}' >"$T/io1.json"
@@ -927,6 +933,28 @@ if [ "$(id -u)" != "0" ]; then
   ok "chat tailer survives an unreadable inbox and shows the next message" grep -qF 'x: POST-CHMOD' "$T/ioB.out"
   fails "chat tailer prints no backtrace for an unreadable inbox" grep -qE '\.rb:[0-9]|Errno' "$T/ioB.out"
 fi
+
+# round 3
+fresh_machine ddA >/dev/null
+tx ddA init --peer user@host --name dda >/dev/null 2>&1
+dd_err="$(tx ddA recv -- 2>&1 >/dev/null)"; dd_rc=$?
+ok "recv -- behaves like recv (exit 0)" test "$dd_rc" = "0"
+fails "recv -- has no optparse backtrace" grep -q 'optparse.rb' <<<"$dd_err"
+dd_err="$(tx ddA recv --all -- 2>&1 >/dev/null)"; dd_rc=$?
+ok "recv --all -- behaves like recv --all (exit 0)" test "$dd_rc" = "0"
+fails "recv --all -- has no odd error" grep -q 'invalid option' <<<"$dd_err"
+dd_err="$(tx ddA recv -- --all 2>&1 >/dev/null)"; dd_rc=$?
+ok "recv -- --all exits 1" test "$dd_rc" = "1"
+ok "recv -- --all says it takes no arguments" grep -qxF 'telex: recv takes no arguments (got: --all)' <<<"$dd_err"
+fails "recv -- --all has no optparse backtrace" grep -q 'optparse.rb' <<<"$dd_err"
+for combo in "--save-patches=$T/ddA/o1 --save-patches $T/ddA/o2" "--save-patches $T/ddA/o1 --save-patches=$T/ddA/o2" "--save-patches $T/ddA/o1 --save-patches $T/ddA/o2"; do
+  # shellcheck disable=SC2086
+  dd_err="$(tx ddA recv $combo 2>&1 >/dev/null)"; dd_rc=$?
+  ok "repeated --save-patches exits 1 ($(sed "s#$T/ddA/##g" <<<"$combo"))" test "$dd_rc" = "1"
+  ok "repeated --save-patches says so" grep -qxF 'telex: --save-patches given more than once' <<<"$dd_err"
+done
+fails "repeated --save-patches creates no directory" test -e "$T/ddA/o1" -o -e "$T/ddA/o2"
+fails "recv --save-patches=-x dies" tx ddA recv --save-patches=-x
 
 # ---- summary ---------------------------------------------------------------
 

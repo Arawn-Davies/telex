@@ -501,20 +501,43 @@ def cmd_recv(args)
   as_json = false
   save_dir = nil
   save_given = false
-  # --save-patches=DIR: take the value here (optparse's exact mode rejects it)
-  args = args.reject do |a|
-    next false unless a.start_with?("--save-patches=")
-
-    save_given = true
-    save_dir = a.split("=", 2)[1]
-    true
+  # A bare "--" ends the options (optparse's exact mode mishandles it).
+  # --save-patches takes its value here, in either "=" or separate-argument
+  # form: optparse's exact mode rejects the "=" form, and one value only.
+  after_dashdash = []
+  if (d = args.index("--"))
+    after_dashdash = args[(d + 1)..]
+    args = args[0...d]
   end
+  save_count = 0
+  rest = []
+  k = 0
+  while k < args.length
+    a = args[k]
+    k += 1
+    if a.start_with?("--save-patches=")
+      save_count += 1
+      save_dir = a.split("=", 2)[1]
+    elsif a == "--save-patches"
+      save_count += 1
+      if k < args.length && !args[k].start_with?("-")
+        save_dir = args[k]
+        k += 1
+      end
+    else
+      rest << a
+    end
+  end
+  die "--save-patches given more than once" if save_count > 1
+
+  save_given = save_count.positive?
+  args = rest
   OptionParser.new do |o|
     o.require_exact = true
     o.on("--all") { show_all = true }
     o.on("--json") { as_json = true }
-    o.on("--save-patches [DIR]") { |v| save_given = true; save_dir = v }
   end.parse!(args)
+  args += after_dashdash
   die "recv takes no arguments (got: #{args.join(" ")})" unless args.empty?
 
   if save_given
@@ -699,7 +722,7 @@ USAGE = <<~TXT
         One poll pass for the /loop skill: flushes the outbox, then checks
         the inbox. Exits 0 whether or not there was anything to send or
         read; exits non-zero only if telex is not initialised, the config is
-        invalid, or the remote command is not found.
+        invalid, the inbox cannot be read, or the remote command is not found.
             /loop 1m /telex watch
 
     telex chat
