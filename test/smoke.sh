@@ -533,6 +533,39 @@ printf '%s' '{"id":"pm3","type":"patch","from":"x","body":"diff --git a/x b/x\n+
 (umask 022; tx pmC recv --save-patches "$T/pmC/patches" >/dev/null 2>&1)
 ok "saved patch files keep the default mode (0644 under umask 022)" mode_is 644 "$T/pmC/patches/pm3.patch"
 
+# control characters are neutralised in human-readable output only
+ESC=$'\e'
+fresh_machine ctA >/dev/null
+tx ctA init --peer user@host --name cta >/dev/null 2>&1
+ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct1", "from" => "evil\e[2Jman", "at" => "2026-01-01T00:00:00Z", "body" => "line1\e[2Jx\nline2\tTAB\u009bC\x7fEND\r"))' "$T/ct1.json"
+ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct2", "type" => "patch", "from" => "p\e[2Jq", "body" => "diff --git a/x b/x\n+ESC\e[2J\n"))' "$T/ct2.json"
+ingest_in ctA "$T/ct1.json" >/dev/null 2>&1
+ingest_in ctA "$T/ct2.json" >/dev/null 2>&1
+ct_out="$(tx ctA recv --all --save-patches "$T/ctA/pp" 2>&1)"
+fails "recv output has no raw ESC byte" grep -qF "$ESC" <<<"$ct_out"
+fails "recv output has no raw DEL byte" grep -qF $'\x7f' <<<"$ct_out"
+ok "recv shows the sanitised from" grep -qF 'from @evil?[2Jman' <<<"$ct_out"
+ok "recv shows the sanitised body" grep -qF 'line1?[2Jx' <<<"$ct_out"
+ok "recv keeps a tab in the body" grep -qF $'line2\tTAB' <<<"$ct_out"
+ok "recv sanitises the saved-patch line" grep -qF 'saved patch from @p?[2Jq' <<<"$ct_out"
+ok "saved patch file keeps its raw ESC" grep -qF "$ESC" "$T/ctA/pp/ct2.patch"
+ct_json="$(tx ctA recv --all --json 2>/dev/null)"
+ok "recv --json keeps the raw control characters (parsed)" ruby -rjson -e 'h = JSON.parse(STDIN.readlines.first); exit(h["from"] == "evil\e[2Jman" && h["body"].include?("\e[2Jx") ? 0 : 1)' <<<"$ct_json"
+ok "the stored inbox is not altered" ruby -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).first); exit(h["from"] == "evil\e[2Jman" ? 0 : 1)' "$T/ctA/inbox.jsonl"
+
+printf 'q\e[2Jr\nsecond' | FAKE_SSH_MODE=down tx ctA send - >/dev/null 2>&1
+ok "control-char message was queued" test "$(outbox_lines ctA)" = "1"
+ct_ob="$(tx ctA outbox 2>&1)"
+fails "outbox preview has no raw ESC byte" grep -qF "$ESC" <<<"$ct_ob"
+ok "outbox preview shows the sanitised text" grep -qF 'q?[2Jr second' <<<"$ct_ob"
+
+fresh_machine ctB >/dev/null
+tx ctB init --peer user@host --name ctb >/dev/null 2>&1
+ruby -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "ct3", "from" => "bo\e[2Jb", "body" => "one\ntwo\e[2J"))' "$T/ct3.json"
+{ sleep 1; ingest_in ctB "$T/ct3.json" >/dev/null 2>&1; sleep 2.5; echo /quit; } | tx ctB chat >"$T/ctB.out" 2>&1
+fails "chat output has no raw clear-screen sequence" grep -qF "${ESC}[2J" "$T/ctB.out"
+ok "chat shows one message on one sanitised line" grep -qF 'bo?[2Jb: one two?[2J' "$T/ctB.out"
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"

@@ -188,6 +188,10 @@ telex recv --save-patches DIR       # also write patch messages to DIR/<id>.patc
                                     # (other characters in the id become _)
 ```
 
+In the human-readable output of `recv`, `chat` and `outbox`, control characters
+(except newline and tab) are shown as `?`. `--json` output and saved patch
+files are not altered.
+
 **Automatic pickup while working.** `telex watch` is one poll pass: it
 flushes the outbox, then runs `recv`, and exits 0 whether or not there was anything to send or read (it exits
 non-zero only if telex is not initialised or the remote command is not

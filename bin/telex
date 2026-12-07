@@ -61,6 +61,13 @@ def save_config(cfg)
   File.write(CONFIG_FILE, JSON.pretty_generate(cfg), perm: 0o600)
 end
 
+# Text printed for humans may come from the peer: replace C0 controls (except
+# newline and tab), DEL and C1 controls with "?" so it cannot drive the
+# terminal. Never used on --json output or stored data.
+def printable(text)
+  text.to_s.scrub("?").gsub(/[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f]/, "?")
+end
+
 def default_name
   ENV["TELEX_NAME"] || (`whoami`.strip rescue nil) || "unknown"
 end
@@ -360,7 +367,7 @@ def cmd_outbox(_args)
       puts "(unreadable line #{i + 1})"
       next
     end
-    preview = e["body"].to_s.tr("\n", " ")[0, 60]
+    preview = printable(e["body"].to_s.tr("\n", " ")[0, 60])
     puts "[#{e["id"]}] (#{e["type"]}) queued at #{e["at"]}: #{preview}"
   end
 end
@@ -409,15 +416,15 @@ def cmd_recv(args)
       safe_id = SecureRandom.uuid if safe_id.empty?
       path = File.join(save_dir, "#{safe_id}.patch")
       File.write(path, envelope["body"].to_s)
-      puts "saved patch from @#{envelope["from"]} -> #{path} (git apply #{path})" unless as_json
+      puts printable("saved patch from @#{envelope["from"]} -> #{path} (git apply #{path})") unless as_json
     end
 
     if as_json
       puts envelope.to_json
     else
-      tag = type == "message" ? "" : " [#{type}]"
-      puts "── from @#{envelope["from"]}#{tag} at #{envelope["at"]} ──"
-      envelope["body"].to_s.each_line { |l| puts "  #{l.chomp}" }
+      tag = type == "message" ? "" : " [#{printable(type)}]"
+      puts "── from @#{printable(envelope["from"])}#{tag} at #{printable(envelope["at"])} ──"
+      envelope["body"].to_s.scrub("?").each_line { |l| puts "  #{printable(l.chomp)}" }
       puts
     end
   end
@@ -456,10 +463,11 @@ def cmd_chat(_args)
       next unless lines.size > last_size
 
       lines[last_size..].each do |line|
-        envelope = JSON.parse(line)
-        print "\r\e[K#{envelope["from"]}: #{envelope["body"].to_s.chomp}\n"
-      rescue JSON::ParserError
-        next
+        envelope = parse_object(line)
+        next unless envelope
+
+        text = printable(envelope["body"].to_s.chomp).gsub("\n", " ")
+        print "\r\e[K#{printable(envelope["from"])}: #{text}\n"
       end
       last_size = lines.size
       print "you> "
