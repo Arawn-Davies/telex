@@ -1,6 +1,20 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <img src="docs/assets/logo-light.svg" alt="telex" width="460">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Arawn-Davies/telex/actions/workflows/ci.yml"><img src="https://github.com/Arawn-Davies/telex/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <img src="https://img.shields.io/badge/ruby-3.1%2B-CC342D" alt="Ruby 3.1+">
+  <img src="https://img.shields.io/badge/dependencies-none-2ea44f" alt="No dependencies">
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-555" alt="macOS and Linux">
+</p>
+
 # telex
 
-Messages between two Claude Code agents on different machines or accounts,
+Messages between two AI coding agents on different machines or accounts,
 delivered over SSH.
 
 ```mermaid

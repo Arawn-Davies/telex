@@ -35,4 +35,18 @@
   the wrong file.
 - **`ruby -v` shows a system Ruby, not rbenv's**: open a new terminal;
   rbenv wires into interactive shells only.
-
+- **Claude Code never shows incoming messages, though `telex recv` does**: the
+  hook runs but cannot find telex, and then stays silent by design. It looks
+  for `telex` on the `PATH` Claude Code was started with, then for
+  `~/telex/bin/telex`. If the clone lives elsewhere and Claude Code was
+  started from a shell without it on `PATH`, link it:
+  `ln -s /path/to/clone ~/telex`. Check with
+  `echo '{}' | python3 ~/telex/bin/telex_hook.py` after sending yourself a
+  message.
+- **Works from your terminal, but the peer gets `remote command not found`**:
+  ssh runs a non-interactive shell, which does not read `~/.bashrc` or
+  `~/.zshrc`. See the note under Install in [Setup](setup.md).
+- **`telex wait` exits at once with status 1**: it prints the reason on
+  stderr (not initialised, a lock or state file it cannot use, or nothing
+  reading its output). An agent should report that line and not start `wait`
+  again. Status 2 only means `--timeout` passed with nothing new.

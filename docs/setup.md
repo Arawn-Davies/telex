@@ -32,6 +32,20 @@ export PATH="$HOME/telex/bin:$PATH"                     # add to ~/.bashrc or ~/
 
 Check: `telex help` prints the usage text.
 
+The peer reaches telex through a non-interactive ssh command, and that shell
+does not read `~/.bashrc` or `~/.zshrc`. Either make `telex` (and a Ruby 3.1+)
+visible to it, or give the full path with `--remote-cmd` at `init`, or use the
+forced command described below, which names the path itself. With zsh, the
+default shell on macOS, `~/.zshenv` is read by every shell, non-interactive
+ones included:
+
+```
+# ~/.zshenv
+export PATH="$HOME/.rbenv/shims:$HOME/telex/bin:$PATH"
+```
+
+Check from the other machine: `ssh <this machine> 'command -v telex; ruby -v'`.
+
 ## Key setup (once per direction)
 
 Messages from A to B travel over an SSH connection that A opens to B. So

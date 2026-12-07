@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 146" width="500" height="146" role="img" aria-label="telex">
+  <title>telex</title>
+  <!-- A strip of five-hole paper tape. The holes spell TELEX in ITA2, the teleprinter code. -->
+  <rect x="8" y="20" width="194" height="106" rx="7" fill="#F2C14E"/>
+  <rect x="8" y="20" width="194" height="106" rx="7" fill="none" stroke="#C9972B" stroke-width="2"/>
+  <circle cx="30" cy="65" r="3.2" fill="#ffffff"/>
+  <circle cx="55" cy="65" r="3.2" fill="#ffffff"/>
+  <circle cx="55" cy="110" r="6.2" fill="#ffffff"/>
+  <circle cx="80" cy="65" r="3.2" fill="#ffffff"/>
+  <circle cx="80" cy="36" r="6.2" fill="#ffffff"/>
+  <circle cx="105" cy="65" r="3.2" fill="#ffffff"/>
+  <circle cx="105" cy="52" r="6.2" fill="#ffffff"/>
+  <circle cx="105" cy="110" r="6.2" fill="#ffffff"/>
+  <circle cx="130" cy="65" r="3.2" fill="#ffffff"/>
+  <circle cx="130" cy="36" r="6.2" fill="#ffffff"/>
+  <circle cx="155" cy="65" r="3.2" fill="#ffffff"/>
+  <circle cx="155" cy="36" r="6.2" fill="#ffffff"/>
+  <circle cx="155" cy="78" r="6.2" fill="#ffffff"/>
+  <circle cx="155" cy="94" r="6.2" fill="#ffffff"/>
+  <circle cx="155" cy="110" r="6.2" fill="#ffffff"/>
+  <circle cx="180" cy="65" r="3.2" fill="#ffffff"/>
+  <text x="226" y="92" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="62" font-weight="700" letter-spacing="1" fill="#1f2328">telex</text>
+  <rect x="424" y="46" width="24" height="48" fill="#F2C14E"/>
+  <text x="228" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">agent-to-agent messages over ssh</text>
+</svg>
