@@ -647,6 +647,77 @@ ok "chat still sends the next line" inbox_has u8B "u8-after"
 ok "chat invalid line is not queued" test "$(outbox_lines u8A)" = "0"
 fails "chat invalid UTF-8 has no backtrace" grep -qE 'Error|\.rb:[0-9]' "$T/u8chat.err"
 
+# round 1: non-ASCII data under the C locale
+fresh_machine lcA >/dev/null
+fresh_machine lcB >/dev/null
+tx lcA init --peer user@host --name lca >/dev/null 2>&1
+tx lcB init --peer user@host --name lcb >/dev/null 2>&1
+printf '%s' '{"id":"lc1","from":"x","body":"café is open"}' >"$T/lc1.json"
+lc_tx() { LANG=C LC_ALL=C tx "$@"; }
+lc_tx lcA ingest <"$T/lc1.json" >/dev/null 2>&1
+lc_dup="$(lc_tx lcA ingest <"$T/lc1.json" 2>/dev/null)"
+ok "C locale: second non-ASCII ingest acks duplicate" grep -q '"duplicate":true' <<<"$lc_dup"
+ok "C locale: duplicate non-ASCII ingest leaves one inbox line" test "$(inbox_lines lcA)" = "1"
+lc_recv="$(lc_tx lcA recv 2>&1)"
+ok "C locale: recv shows a non-ASCII body" grep -qF 'café is open' <<<"$lc_recv"
+fails "C locale: recv does not warn unreadable" grep -q 'unreadable' <<<"$lc_recv"
+printf 'naïve-first' | FAKE_SSH_MODE=down tx lcA send - >/dev/null 2>&1
+FAKE_SSH_MODE=down tx lcA send "second-ascii" >/dev/null 2>&1
+ok "C locale: outbox lists a non-ASCII queued message" grep -qF 'naïve-first' <<<"$(lc_tx lcA outbox 2>&1)"
+fails "C locale: outbox does not call it unreadable" grep -q 'unreadable' <<<"$(lc_tx lcA outbox 2>&1)"
+FAKE_PEER_HOME="$T/lcB" lc_tx lcA flush >/dev/null 2>&1
+ok "C locale: flush delivered both queued messages" test "$(inbox_lines lcB)" = "2"
+ok "C locale: flush kept the order" test "$(ruby -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["body"] }.join(",")' "$T/lcB/inbox.jsonl")" = "naïve-first,second-ascii"
+
+# round 1: a half-written final inbox line is never consumed
+fresh_machine hwA >/dev/null
+fresh_machine hwB >/dev/null
+tx hwA init --peer user@host --name hwa >/dev/null 2>&1
+tx hwB init --peer user@host --name hwb >/dev/null 2>&1
+for m in hwA hwB; do
+  printf '%s' '{"id":"hw0","body":"first"}' | tx $m ingest >/dev/null 2>&1
+  tx $m recv >/dev/null 2>&1
+  printf '{"id":"hw1","from":"x","at":"t","received_at":"t","type":"message","bo' >>"$T/$m/inbox.jsonl"
+done
+hw_err="$(tx hwA recv 2>&1)"
+fails "partial line: recv does not warn unreadable" grep -q 'unreadable' <<<"$hw_err"
+ok "partial line: recv shows nothing new" grep -q 'no new messages' <<<"$hw_err"
+ok "partial line: cursor stays before it" test "$(cat "$T/hwA/state")" = "1"
+fails "partial line: recv --json prints nothing" test -n "$(tx hwB recv --json 2>&1)"
+ok "partial line: --json leaves the cursor before it" test "$(cat "$T/hwB/state")" = "1"
+for m in hwA hwB; do printf 'dy":"IMPORTANT"}\n' >>"$T/$m/inbox.jsonl"; done
+ok "completed line: recv shows the message" grep -q 'IMPORTANT' <<<"$(tx hwA recv 2>&1)"
+ok "completed line: recv --json shows the message" grep -q 'IMPORTANT' <<<"$(tx hwB recv --json 2>&1)"
+ruby -e 'f = File.open(ARGV[0], "a"); f.flock(File::LOCK_EX); File.write(ARGV[1], "locked"); sleep 3' "$T/hwA/inbox.jsonl" "$T/hw.locked" &
+hw_wait=0; while [ ! -f "$T/hw.locked" ] && [ "$hw_wait" -lt 100 ]; do sleep 0.1; hw_wait=$((hw_wait + 1)); done
+hw_t0=$(date +%s)
+tx hwA recv --all >/dev/null 2>&1
+hw_el=$(( $(date +%s) - hw_t0 ))
+wait
+ok "recv waits for ingest's exclusive lock" test "$hw_el" -ge 2
+
+# round 1: only unreadable new lines count as nothing new
+fresh_machine unA >/dev/null
+tx unA init --peer user@host --name una >/dev/null 2>&1
+echo garbage >>"$T/unA/inbox.jsonl"
+un_out="$(tx unA recv 2>/dev/null)"
+ok "recv with only an unreadable line says no new messages" grep -q 'no new messages' <<<"$un_out"
+ok "recv past an unreadable line advances the cursor" test "$(cat "$T/unA/state")" = "1"
+echo garbage >>"$T/unA/inbox.jsonl"
+ok "watch with only unreadable lines says nothing new" grep -q 'nothing new' <<<"$(tx unA watch 2>/dev/null)"
+fails "watch with only unreadable lines does not say new messages" grep -q 'new messages above' <<<"$(echo garbage >>"$T/unA/inbox.jsonl"; tx unA watch 2>/dev/null)"
+fails "recv --json with only unreadable lines prints nothing" test -n "$(echo garbage >>"$T/unA/inbox.jsonl"; tx unA recv --json 2>/dev/null)"
+
+# round 1: recv rejects unknown options
+for ra in "--bogus" "--sav-patches d"; do
+  # shellcheck disable=SC2086
+  rb_err="$(tx unA recv $ra 2>&1 >/dev/null)"
+  rb_rc=$?
+  ok "recv $ra exits 1" test "$rb_rc" = "1"
+  ok "recv $ra prints one telex: line" test "$(grep -c '^telex: ' <<<"$rb_err")" = "1" -a "$(grep -c '' <<<"$rb_err")" = "1"
+done
+fails "recv --save-patches -x dies" tx unA recv --save-patches -x
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"

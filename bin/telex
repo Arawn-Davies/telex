@@ -19,6 +19,11 @@ require "optparse"
 require "fileutils"
 require "securerandom"
 
+# Every file telex reads is UTF-8 whatever the locale; under LANG=C Ruby
+# would otherwise read it as US-ASCII and JSON.parse would reject non-ASCII.
+Encoding.default_external = Encoding::UTF_8
+Encoding.default_internal = nil
+
 $stdout.sync = true
 $stderr.sync = true
 
@@ -403,18 +408,37 @@ def patch_path(dir, safe_id, body)
   end
 end
 
+# Complete (newline-terminated) lines of the inbox, read under a shared lock
+# so a concurrent ingest's write is never seen half-done. A final line with
+# no newline is an ingest still writing: it is left for the next call.
+def read_inbox_lines
+  return [] unless File.exist?(INBOX_FILE)
+
+  lines = File.open(INBOX_FILE, "r") do |f|
+    f.flock(File::LOCK_SH)
+    f.readlines
+  end
+  lines.select { |l| l.end_with?("\n") }
+end
+
 def cmd_recv(args)
   load_config # just to give a clean error if uninitialized
-  show_all = args.include?("--all")
-  as_json = args.include?("--json")
+  show_all = false
+  as_json = false
   save_dir = nil
-  if (i = args.index("--save-patches"))
-    save_dir = args[i + 1]
+  save_given = false
+  OptionParser.new do |o|
+    o.require_exact = true
+    o.on("--all") { show_all = true }
+    o.on("--json") { as_json = true }
+    o.on("--save-patches [DIR]") { |v| save_given = true; save_dir = v }
+  end.parse!(args)
+  if save_given
     die "--save-patches needs a directory argument" if save_dir.nil? || save_dir.start_with?("-")
     FileUtils.mkdir_p(save_dir)
   end
 
-  lines = File.exist?(INBOX_FILE) ? File.readlines(INBOX_FILE) : []
+  lines = read_inbox_lines
   start = show_all ? 0 : cursor_get
   new_lines = lines[start..] || []
 
@@ -423,12 +447,14 @@ def cmd_recv(args)
     return false
   end
 
+  shown = 0
   new_lines.each_with_index do |line, i|
     envelope = parse_object(line)
     if envelope.nil?
       warn "telex: skipping unreadable inbox line #{start + i + 1}"
       next
     end
+    shown += 1
     type = envelope["type"] || "message"
 
     if save_dir && type == "patch"
@@ -451,7 +477,8 @@ def cmd_recv(args)
   end
 
   cursor_set(lines.length) unless show_all
-  true
+  puts "(no new messages)" if shown.zero? && !as_json
+  shown.positive?
 end
 
 def cmd_watch(_args)
@@ -476,11 +503,11 @@ def cmd_chat(_args)
   puts "telex chat: talking to #{peer} as '#{cfg["name"]}'. /quit to exit."
 
   stop = false
-  last_size = File.exist?(INBOX_FILE) ? File.readlines(INBOX_FILE).size : 0
+  last_size = read_inbox_lines.size
   tailer = Thread.new do
     until stop
       sleep 1
-      lines = File.exist?(INBOX_FILE) ? File.readlines(INBOX_FILE) : []
+      lines = read_inbox_lines
       next unless lines.size > last_size
 
       lines[last_size..].each do |line|
