@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """UserPromptSubmit hook: surface new telex messages as context, silently.
 
-Never errors and never blocks the prompt — any failure just means no
-context gets added. Run standalone: `python3 telex_hook.py`.
+Never errors and never blocks the prompt: it always exits 0, and stays
+silent when telex is missing, not initialised or too slow. If `telex recv`
+itself fails, the context says so, so a broken inbox is not mistaken for no
+mail. Run standalone: `python3 telex_hook.py`.
 """
 import json
 import os
@@ -22,13 +24,14 @@ def find_telex():
 
 def report_failure(stderr):
     """recv failed: say so, or messages would silently stop reaching the agent."""
-    first = next((l.strip() for l in (stderr or "").splitlines() if l.strip()), "")
-    if not first:
+    # the last line is the fatal error; earlier ones may be warnings
+    lines = [l.strip() for l in (stderr or "").splitlines() if l.strip()]
+    if not lines:
         return
-    first = re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", first)[:200]
+    last = re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", lines[-1])[:200]
     context = (
         "telex could not check the inbox, so new messages from your collaborator "
-        f"may be waiting unseen: {first}\n\nTell the user about this."
+        f"may be waiting unseen: {last}\n\nTell the user about this."
     )
     print(json.dumps({
         "hookSpecificOutput": {
@@ -57,7 +60,8 @@ def main():
 
     result = subprocess.run(
         [telex, "recv", "--json"],
-        capture_output=True, text=True, timeout=5, env=env, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=5, env=env, check=False,
     )
     if result.returncode != 0:
         report_failure(result.stderr)

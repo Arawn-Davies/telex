@@ -197,6 +197,10 @@ telex flush      # retry the outbox now, in order
 telex outbox     # list what is still queued
 ```
 
+`flush` prints `telex flush: delivered N, M still pending` when something is
+still waiting, and appends `, K unreadable line(s) kept` if the outbox holds
+lines it cannot read; those are never sent and never block anything.
+
 **Check your inbox.** This reads the local file only, with no network call,
 so it is cheap to run often:
 
@@ -264,7 +268,7 @@ The envelope travels on stdin only, never in the argument list. Outcomes:
 |--------------------------------------------------|----------------------------------------------------------|
 | exit 0                                           | delivered                                                |
 | exit 255, 30 s deadline (ssh is killed), ssh not runnable | unreachable: queued in the outbox, retried later |
-| exit 127                                         | aborts with a hint to set `remote_cmd`; `send` does not queue |
+| exit 127                                         | aborts with a hint to set `remote_cmd`; `send` and `chat` queue their message first and say so (`send --to` says it was not sent) |
 | any other exit                                   | queued, with a warning showing the first line of the peer's stderr |
 
 With `send --to <other target>` nothing is ever queued: a failed delivery exits 1.
@@ -322,7 +326,9 @@ For the hook, merge the `hooks` key of
 `claude-integration/hook-settings-snippet.json` into `~/.claude/settings.json`
 (append to an existing `UserPromptSubmit` array rather than replacing it).
 The hook runs `python3 "$HOME/telex/bin/telex_hook.py"`, which runs
-`telex recv --json` and adds any new messages to the turn's context.
+`telex recv --json` and adds any new messages to the turn's context. If `recv`
+itself fails, the hook adds one line with the last line of its error, so a
+broken inbox is not mistaken for no mail.
 
 ## Troubleshooting
 
@@ -338,7 +344,9 @@ The hook runs `python3 "$HOME/telex/bin/telex_hook.py"`, which runs
   rewrites the whole config, so leaving them out drops your `-i` key and
   resets `name`), or set `remote_cmd` in `~/.telex/config.json`. With a forced
   command the peer ignores the requested command, so fix the `PATH` prefix in
-  the `authorized_keys` line instead.
+  the `authorized_keys` line instead. A `send` or `chat` message that hit
+  this error is already queued (the error ends with `message queued [id]`);
+  run `telex flush` after fixing it.
 - **Forced command fails but your own ssh login works**: the forced command
   has no rbenv `PATH`. Use the `PATH=$HOME/.rbenv/shims:$PATH` prefix shown
   in the key setup section.

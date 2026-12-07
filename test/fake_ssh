@@ -9,7 +9,10 @@
 #   linger             run ingest as deliver, leave a background sleep holding our stdout/stderr (pid in $FAKE_LINGER_PID_FILE), exit with ingest's code
 #   slow               sleep ${FAKE_SSH_DELAY:-2} seconds, then behave exactly like deliver
 #   slowdown           sleep ${FAKE_SSH_DELAY:-2} seconds, then exit 255 (connection lost after a wait)
+#   seq                call N behaves as the Nth word of $FAKE_SSH_SEQ (any of the modes here but seq; the last word serves every later call). Calls are counted across processes with mkdir in $FAKE_SSH_SEQ_DIR, which must be empty at the start
 #   hang               ignore stdin and sleep 120s (exercises the deadline kill); pid in $FAKE_HANG_PID_FILE if set
+# slow and slowdown wait ${FAKE_SSH_DELAY:-2} seconds, unless FAKE_SSH_GATE is set: then each such call waits until that file exists (at most 20 s), so a test can release the call
+# when something else has happened instead of guessing a delay.
 # FAKE_PEER_HOME is the peer's TELEX_HOME. Every call appends its argv, one
 # argument per line, to $FAKE_SSH_LOG if set. argv is otherwise ignored.
 # If FAKE_SSH_ATTEMPT_LOG is set, every call also appends "start <envelope id>"
@@ -32,7 +35,29 @@ if [ -n "${FAKE_SSH_ATTEMPT_LOG:-}" ]; then
   exec <"$attempt_in"
 fi
 
-case "${FAKE_SSH_MODE:-deliver}" in
+pause() {
+  local i=0
+  if [ -z "${FAKE_SSH_GATE:-}" ]; then
+    sleep "${FAKE_SSH_DELAY:-2}"
+    return
+  fi
+  while [ ! -e "$FAKE_SSH_GATE" ] && [ "$i" -lt 200 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+}
+
+MODE="${FAKE_SSH_MODE:-deliver}"
+if [ "$MODE" = seq ]; then
+  mkdir -p "$FAKE_SSH_SEQ_DIR"
+  n=1
+  until mkdir "$FAKE_SSH_SEQ_DIR/$n" 2>/dev/null; do n=$((n + 1)); done
+  read -ra seq_words <<<"$FAKE_SSH_SEQ"
+  [ "$n" -gt "${#seq_words[@]}" ] && n=${#seq_words[@]}
+  MODE="${seq_words[$((n - 1))]}"
+fi
+
+case "$MODE" in
   deliver | slow | drop-after | linger)
     if [ -z "${FAKE_PEER_HOME:-}" ]; then
       echo "fake_ssh: FAKE_PEER_HOME is not set" >&2
@@ -41,18 +66,18 @@ case "${FAKE_SSH_MODE:-deliver}" in
     ;;
 esac
 
-case "${FAKE_SSH_MODE:-deliver}" in
+case "$MODE" in
   deliver)
     TELEX_HOME="${FAKE_PEER_HOME:-}" "$TELEX_BIN" ingest
     exit $?
     ;;
   slow)
-    sleep "${FAKE_SSH_DELAY:-2}"
+    pause
     TELEX_HOME="${FAKE_PEER_HOME:-}" "$TELEX_BIN" ingest
     exit $?
     ;;
   slowdown)
-    sleep "${FAKE_SSH_DELAY:-2}"
+    pause
     exit 255
     ;;
   down)

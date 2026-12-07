@@ -159,11 +159,11 @@ doesn't replace an active `/loop`.
 
 ## Hygiene
 
-- A `send` warning that it was "queued behind N undelivered message(s)" or
-  that "another telex process is flushing the outbox" only means the message
-  was queued to keep delivery in order and will normally go out by itself;
-  nothing needs doing. If the same `ingest failed (exit N)` warning keeps
-  repeating, the message at the head of the outbox is being rejected and
+- A `send` warning that it was "queued behind N undelivered message(s)"
+  means a delivery in this process failed, so the message goes out on a later
+  `send`, `flush` or `watch`; "another telex process is flushing the outbox"
+  means that process will deliver it. Neither needs anything from you.
+  If the same `ingest failed (exit N)` warning keeps repeating, the message at the head of the outbox is being rejected and
   everything behind it is stuck: tell the user and point them at the README
   troubleshooting entry for `ingest failed`; do not edit the outbox yourself.
 - `telex outbox` before assuming a message got through: an unreachable
@@ -171,7 +171,8 @@ doesn't replace an active `/loop`.
   flushed. `send` refuses a message over 8 MiB (8388608 bytes) outright, so split
   large patches, and refuses a body that is not valid UTF-8 (text only). A queued message the peer keeps rejecting for another reason
   blocks the ones behind it; tell the user rather than editing `~/.telex/outbox.jsonl` yourself.
-- If `send` aborts saying the remote command was not found, `remote_cmd`
+- If `send` aborts saying the remote command was not found (the message is
+  already queued: the error ends with `message queued [id]`), `remote_cmd`
   in THIS side's config must name the path to telex on the peer: re-run
   `telex init` with the same `--peer`, `--name` and `--ssh-opt` options as
   before plus `--remote-cmd /full/path/to/telex` (`init` rewrites the whole

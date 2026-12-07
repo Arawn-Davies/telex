@@ -8,6 +8,11 @@ PART="${TELEX_SMOKE_PART:-}"
 if [ -n "$PART" ]; then
   T="$TELEX_SMOKE_T/$PART"
   mkdir -p "$T"
+  # run_bounded jobs are process groups of their own, which the runner's kill of
+  # this part's group does not reach: this part kills them itself when it ends
+  # or is told to stop (TERM from the runner, INT from the terminal)
+  trap 'kill_recorded_groups "$T"' EXIT
+  trap 'exit 143' TERM INT
 else
   T="$(mktemp -d)"
   trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$T"' EXIT
@@ -98,24 +103,49 @@ cp_seed() {
   ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], (1..ARGV[1].to_i).map { |i| JSON.generate("id" => "c#{i}", "from" => "x", "at" => "t", "received_at" => "t", "type" => "message", "body" => "body c#{i}") + "\n" }.join)' "$T/$1/inbox.jsonl" "$2"
   printf '%s' "$3" >"$T/$1/state"
 }
+# kill_recorded_groups DIR: kill every process group recorded under DIR/.pgids
+# (see run_bounded), TERM first so a fake ssh can clean up, KILL after a moment.
+kill_recorded_groups() {
+  local f g any=
+  for f in "$1"/.pgids/*; do
+    [ -e "$f" ] || continue
+    g="${f##*/}"
+    kill -TERM -- "-$g" 2>/dev/null
+    any=1
+  done
+  [ -n "$any" ] || return 0
+  sleep 0.3
+  for f in "$1"/.pgids/*; do
+    [ -e "$f" ] || continue
+    kill -KILL -- "-${f##*/}" 2>/dev/null
+    rm -f "$f"
+  done
+}
 # run_bounded SECS OUT cmd...: run cmd with stdout+stderr in OUT; kill it if it is still running after SECS. Status: cmd's, or 124 when killed.
+# The job's process group id is recorded in $T/.pgids/<pgid> while it runs, so that whoever stops this part (its timeout or its traps) can kill it too.
 run_bounded() {
-  local secs="$1" out="$2" pid i=0
+  local secs="$1" out="$2" pid i=0 rc
   shift 2
+  mkdir -p "$T/.pgids"
   # job control gives the background job its own process group, so the whole
   # tree (ruby, fake ssh, sleeps) can be killed together on a timeout
   set -m
   "$@" >"$out" 2>&1 </dev/null &
   pid=$!
   set +m
+  : >"$T/.pgids/$pid"
   while kill -0 "$pid" 2>/dev/null && [ "$i" -lt $((secs * 10)) ]; do sleep 0.1; i=$((i + 1)); done
   if kill -0 "$pid" 2>/dev/null; then
     kill -KILL -- "-$pid" 2>/dev/null
     kill -KILL "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
+    rm -f "$T/.pgids/$pid"
     return 124
   fi
   wait "$pid"
+  rc=$?
+  rm -f "$T/.pgids/$pid"
+  return "$rc"
 }
 # peer_bodies NAME: the peer inbox bodies, comma-joined
 peer_bodies() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["body"] }.join(",")' "$T/$1/inbox.jsonl"; }
@@ -254,11 +284,13 @@ ok "flush delivers all three" test "$(inbox_lines dB)" = "$((before + 3))"
 ok "flush preserves send order" test "$(tail -3 "$T/dB/inbox.jsonl" | ruby -Eutf-8 -rjson -e 'puts STDIN.readlines.map { |l| JSON.parse(l)["body"] }.join(",")')" = "ordered-1,ordered-2,ordered-3"
 
 before_out="$(outbox_lines dA)"
-miss_err="$(FAKE_SSH_MODE=missing tx dA send "never-queued" 2>&1 >/dev/null)"
+miss_err="$(FAKE_SSH_MODE=missing tx dA send "queued-by-127" 2>&1 >/dev/null)"
 miss_rc=$?
 ok "missing remote command exits non-zero" test "$miss_rc" != "0"
 ok "missing remote command mentions remote_cmd" grep -q 'remote_cmd' <<<"$miss_err"
-ok "missing remote command does not queue" test "$(outbox_lines dA)" = "$before_out"
+ok "missing remote command queues the message" test "$(outbox_lines dA)" = "$((before_out + 1))"
+ok "missing remote command says the message was queued" grep -q ' — message queued \[' <<<"$miss_err"
+tx dA flush >/dev/null 2>&1
 
 fail_err="$(FAKE_SSH_MODE=fail tx dA send "boom-queued" 2>&1 >/dev/null)"
 ok "remote error queues the message" test "$(outbox_lines dA)" = "1"
@@ -1990,29 +2022,68 @@ ok "recv left the victim alone" test "$(cat "$T/g7.victim")" = "VICTIM"
 
 part_p25() {
 # ---- H1: nothing is left stranded in the outbox when the last process exits
+# The rounds run side by side, each on its own machine directories; their
+# results are checked afterwards, in a fixed order.
 h1_send() { printf '%s' "$2" | tx "$1" send -; }
-for hr in 1 2 3 4 5 6 7 8 9 10; do
-  n="h1s$hr"
-  fresh_machine "$n" >/dev/null
-  fresh_machine "${n}P" >/dev/null
-  tx "$n" init --peer user@host --name a >/dev/null 2>&1
-  tx "${n}P" init --peer x@y --name p >/dev/null 2>&1
+h1_machines() { # NAME: a sender and its peer, initialised
+  fresh_machine "$1" >/dev/null
+  fresh_machine "${1}P" >/dev/null
+  tx "$1" init --peer user@host --name a >/dev/null 2>&1
+  tx "${1}P" init --peer x@y --name p >/dev/null 2>&1
+}
+h1_strand_round() { # N: OLD-A is queued; S1 delivers it (held at the first attempt) while S2 sends
+  local n="h1s$1" pid
+  h1_machines "$n"
   export FAKE_PEER_HOME="$T/${n}P"
   FAKE_SSH_MODE=down h1_send "$n" OLD-A >/dev/null 2>&1
-  FAKE_SSH_MODE=slow FAKE_SSH_DELAY=1.5 run_bounded 40 "$T/$n.s1" h1_send "$n" S1-MSG &
-  h1_pid=$!
-  sleep 0.5
+  : >"$T/$n.att"
+  FAKE_SSH_GATE="$T/$n.gate" FAKE_SSH_ATTEMPT_LOG="$T/$n.att" FAKE_SSH_MODE=slow run_bounded 40 "$T/$n.s1" h1_send "$n" S1-MSG &
+  pid=$!
+  wait_for "$T/$n.att" start # S1 holds the flush lock and has its first attempt in flight
   FAKE_SSH_MODE=deliver run_bounded 40 "$T/$n.s2" h1_send "$n" S2-MSG
-  h1_rc2=$?
-  wait "$h1_pid"
-  h1_rc1=$?
-  ok "[strand $hr] both senders exit 0" test "$h1_rc1" = "0" -a "$h1_rc2" = "0"
+  echo $? >"$T/$n.rc2"
+  : >"$T/$n.gate" # S2 is done: S1's attempt goes through
+  wait "$pid"
+  echo $? >"$T/$n.rc1"
+}
+h1_inv_round() { # N: H's direct delivery fails (held until Q has queued behind it); the next two attempts deliver, then fail
+  local n="h1j$1" pid
+  h1_machines "$n"
+  export FAKE_PEER_HOME="$T/${n}P" FAKE_SSH_ATTEMPT_LOG="$T/$n.att"
+  : >"$FAKE_SSH_ATTEMPT_LOG"
+  FAKE_SSH_GATE="$T/$n.gate" FAKE_SSH_MODE=seq FAKE_SSH_SEQ="slowdown deliver down" FAKE_SSH_SEQ_DIR="$T/$n.seq" \
+    run_bounded 40 "$T/$n.h" h1_send "$n" H-MSG &
+  pid=$!
+  wait_for "$T/$n.att" start # H holds the flush lock and its direct delivery is in flight
+  FAKE_SSH_MODE=deliver run_bounded 40 "$T/$n.q" h1_send "$n" Q-MSG
+  : >"$T/$n.gate" # Q is queued: H's delivery fails now
+  wait "$pid"
+}
+for hr in 1 2 3 4 5 6 7 8 9 10; do
+  (h1_strand_round "$hr") &
+  (h1_inv_round "$hr") &
+done
+wait
+for hr in 1 2 3 4 5 6 7 8 9 10; do
+  n="h1s$hr"
+  ok "[strand $hr] both senders exit 0" test "$(cat "$T/$n.rc1")" = "0" -a "$(cat "$T/$n.rc2")" = "0"
   ok "[strand $hr] the outbox is empty" test "$(outbox_lines "$n")" = "0"
-  ok "[strand $hr] the peer has all three, in queue order, once each" test "$(peer_bodies "${n}P")" = "OLD-A,S1-MSG,S2-MSG"
+  ok "[strand $hr] the peer has the old message first" test "$(peer_bodies "${n}P" | cut -d, -f1)" = "OLD-A"
+  ok "[strand $hr] the peer has all three, once each" test "$(peer_bodies "${n}P" | tr ',' '\n' | LC_ALL=C sort | tr '\n' ',')" = "OLD-A,S1-MSG,S2-MSG,"
   ok "[strand $hr] the first sender says sent" grep -q '^sent (message)' "$T/$n.s1"
   ok "[strand $hr] the second sender says sent or that another process delivers it" grep -qE '^sent \(message\)|deferred \(another telex process is flushing' "$T/$n.s2"
 done
-unset FAKE_PEER_HOME
+
+# ---- J1: a message queued behind a direct delivery that then fails is tried, not stranded
+for hr in 1 2 3 4 5 6 7 8 9 10; do
+  n="h1j$hr"
+  qid="$(grep -o '\[[0-9a-f-]*\]' "$T/$n.q" | head -1 | tr -d '[]')"
+  ok "[inv $hr] the message queued behind the failing delivery reached the peer exactly once" test "$(body_count "${n}P" inbox Q-MSG)" = "1"
+  ok "[inv $hr] only the failed message is left in the outbox" test "$(outbox_lines "$n")" = "1" -a "$(body_count "$n" outbox H-MSG)" = "1"
+  ok "[inv $hr] the failed sender says its own delivery failed" grep -q 'delivery to user@host failed right now' "$T/$n.h"
+  fails "[inv $hr] the failed sender does not say it is queued behind another message" grep -q 'queued behind' "$T/$n.h"
+  ok "[inv $hr] the fake ssh was asked to deliver the queued message" test -n "$qid" -a "$(grep -c "^start $qid\$" "$T/$n.att")" -ge 1
+done
 }
 
 part_p26() {
@@ -2029,10 +2100,10 @@ h1_burst() { # NAME OLD(1|0)
     (sleep "0.$((RANDOM % 6))"; FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.4 run_bounded 60 "$T/$n.b$w" h1_send "$n" "b$w") &
   done
   wait
-  unset FAKE_PEER_HOME
 }
+for hr in 1 2 3 4 5 6 7 8 9 10; do (h1_burst "h1b$hr" 1) & done
+wait
 for hr in 1 2 3 4 5 6 7 8 9 10; do
-  h1_burst "h1b$hr" 1
   ok "[burst $hr] all six reached the peer exactly once" test "$(peer_bodies "h1b${hr}P" | tr ',' '\n' | LC_ALL=C sort | tr '\n' ',')" = "OLD,b1,b2,b3,b4,b5,"
   ok "[burst $hr] the outbox is empty" test "$(outbox_lines "h1b$hr")" = "0"
 done
@@ -2040,8 +2111,8 @@ done
 
 part_p27() {
 h1_send() { printf '%s' "$2" | tx "$1" send -; }
-for hr in 1 2 3 4 5 6 7 8 9 10; do
-  n="h1z$hr"
+h1_burst0() { # NAME: five senders at random offsets, nothing queued before
+  local n="$1" w
   fresh_machine "$n" >/dev/null
   fresh_machine "${n}P" >/dev/null
   tx "$n" init --peer user@host --name a >/dev/null 2>&1
@@ -2051,7 +2122,11 @@ for hr in 1 2 3 4 5 6 7 8 9 10; do
     (sleep "0.$((RANDOM % 6))"; FAKE_SSH_MODE=slow FAKE_SSH_DELAY=0.4 run_bounded 60 "$T/$n.b$w" h1_send "$n" "b$w") &
   done
   wait
-  unset FAKE_PEER_HOME
+}
+for hr in 1 2 3 4 5 6 7 8 9 10; do (h1_burst0 "h1z$hr") & done
+wait
+for hr in 1 2 3 4 5 6 7 8 9 10; do
+  n="h1z$hr"
   ok "[burst0 $hr] all five reached the peer exactly once" test "$(peer_bodies "${n}P" | tr ',' '\n' | sort | tr '\n' ',')" = "b1,b2,b3,b4,b5,"
   ok "[burst0 $hr] the outbox is empty" test "$(outbox_lines "$n")" = "0"
 done
@@ -2146,14 +2221,167 @@ ok "flush -- --help exits 1" test "$h10_rc" = "1"
 ok "flush -- --help says it takes no arguments" grep -qx 'telex: flush takes no arguments (got: --help)' "$T/h10.err"
 }
 
+part_p29() {
+j_send() { printf '%s' "$2" | tx "$1" send ${3+"$3" "$4"} -; }
+j_machines() { # NAME: a sender and its peer, initialised
+  fresh_machine "$1" >/dev/null
+  fresh_machine "${1}P" >/dev/null
+  tx "$1" init --peer user@host --name a >/dev/null 2>&1
+  tx "${1}P" init --peer x@y --name p >/dev/null 2>&1
+}
+
+# ---- J2: exit 127 on a direct send or chat line queues the message and says so
+j_machines j2a
+FAKE_SSH_MODE=missing run_bounded 20 "$T/j2a.out" j_send j2a J2-DIRECT
+j2_rc=$?
+ok "[127 send] exits 1" test "$j2_rc" = "1"
+ok "[127 send] says the remote command was not found" grep -q 'remote command not found' "$T/j2a.out"
+ok "[127 send] says the message was queued, with its id" grep -qE ' — message queued \[[0-9a-f-]{36}\]$' "$T/j2a.out"
+ok "[127 send] is one line" test "$(grep -c '' "$T/j2a.out")" = "1"
+ok "[127 send] the message is in the outbox once" test "$(body_count j2a outbox J2-DIRECT)" = "1"
+ok "[127 send] the id in the error is the id in the outbox" grep -qF "$(grep -o '\[[0-9a-f-]\{36\}\]' "$T/j2a.out" | tr -d '[]')" "$T/j2a/outbox.jsonl"
+FAKE_PEER_HOME="$T/j2aP" tx j2a flush >/dev/null 2>&1
+ok "[127 send] a later flush delivers it once" test "$(body_count j2aP inbox J2-DIRECT)" = "1"
+ok "[127 send] and empties the outbox" test "$(outbox_lines j2a)" = "0"
+
+j_machines j2b
+FAKE_SSH_MODE=down j_send j2b J2-OLD >/dev/null 2>&1
+FAKE_SSH_MODE=missing run_bounded 20 "$T/j2b.out" j_send j2b J2-NEW
+j2_rc=$?
+ok "[127 behind a queued message] exits 1" test "$j2_rc" = "1"
+ok "[127 behind a queued message] says the message was queued" grep -qE ' — message queued \[[0-9a-f-]{36}\]$' "$T/j2b.out"
+ok "[127 behind a queued message] the outbox holds both, once each" test "$(body_count j2b outbox J2-OLD)" = "1" -a "$(body_count j2b outbox J2-NEW)" = "1" -a "$(outbox_lines j2b)" = "2"
+FAKE_PEER_HOME="$T/j2bP" tx j2b flush >/dev/null 2>&1
+ok "[127 behind a queued message] a later flush delivers both in order" test "$(peer_bodies j2bP)" = "J2-OLD,J2-NEW" -a "$(outbox_lines j2b)" = "0"
+
+j_machines j2c
+FAKE_SSH_MODE=missing run_bounded 20 "$T/j2c.out" j_send j2c J2-TO --to other@host
+j2_rc=$?
+ok "[127 send --to] exits 1" test "$j2_rc" = "1"
+ok "[127 send --to] says the message was not sent" grep -qE ' — message not sent$' "$T/j2c.out"
+fails "[127 send --to] does not claim it was queued" grep -q 'message queued' "$T/j2c.out"
+ok "[127 send --to] queues nothing" test "$(outbox_lines j2c)" = "0"
+
+j_machines j2d
+j2_chat() { printf '%s\n' "$2" | tx "$1" chat; }
+FAKE_SSH_MODE=missing run_bounded 20 "$T/j2d.out" j2_chat j2d J2-CHAT
+j2_rc=$?
+ok "[127 chat] exits 1" test "$j2_rc" = "1"
+ok "[127 chat] says the message was queued" grep -qE ' — message queued \[[0-9a-f-]{36}\]$' <(grep '^telex: remote' "$T/j2d.out")
+ok "[127 chat] the line is in the outbox once" test "$(body_count j2d outbox J2-CHAT)" = "1"
+FAKE_PEER_HOME="$T/j2dP" tx j2d flush >/dev/null 2>&1
+ok "[127 chat] a later flush delivers it" test "$(body_count j2dP inbox J2-CHAT)" = "1" -a "$(outbox_lines j2d)" = "0"
+
+j_machines j2e
+FAKE_SSH_MODE=down j_send j2e J2-F1 >/dev/null 2>&1
+FAKE_SSH_MODE=missing run_bounded 20 "$T/j2e.flush" tx j2e flush
+j2_rc=$?
+ok "[127 flush] still exits 1" test "$j2_rc" = "1"
+ok "[127 flush] with the plain error" grep -q 'remote command not found' "$T/j2e.flush"
+fails "[127 flush] the error does not mention queueing or sending" grep -qE 'message (queued|not sent)' "$T/j2e.flush"
+FAKE_SSH_MODE=missing run_bounded 20 "$T/j2e.watch" tx j2e watch
+j2_rc=$?
+ok "[127 watch] still exits 1" test "$j2_rc" = "1"
+ok "[127 watch] with the plain error" grep -q 'remote command not found' "$T/j2e.watch"
+fails "[127 watch] the error does not mention queueing or sending" grep -qE 'message (queued|not sent)' "$T/j2e.watch"
+ok "[127 flush/watch] the outbox is intact" test "$(outbox_lines j2e)" = "1"
+
+# ---- J3: a read-only config dir is a one-line error, and nothing ends in a backtrace
+j3_one() { [ "$(grep -c '' "$1")" = "1" ] && grep -q "^telex: cannot use $2" "$1" && ! grep -qE 'bin/telex:|\.rb:[0-9]|Errno::' "$1"; }
+if [ "$(id -u)" != 0 ]; then
+  fresh_machine j3A >/dev/null
+  chmod 500 "$T/j3A"
+  run_bounded 10 "$T/j3A.out" tx j3A init --peer user@host --name a
+  j3_rc=$?
+  chmod 700 "$T/j3A"
+  ok "init in a read-only config dir exits 1" test "$j3_rc" = "1"
+  ok "init in a read-only config dir is one 'cannot use' line without a backtrace" j3_one "$T/j3A.out" "$T/j3A/config.json"
+  fresh_machine j3B >/dev/null
+  chmod 500 "$T/j3B"
+  run_bounded 10 "$T/j3B.out" tx j3B/sub init --peer user@host --name a
+  j3_rc=$?
+  chmod 700 "$T/j3B"
+  ok "init where the config dir cannot be created exits 1" test "$j3_rc" = "1"
+  ok "init where the config dir cannot be created is one 'cannot use' line without a backtrace" j3_one "$T/j3B.out" "$T/j3B/sub"
+else
+  echo "ok   (skipped: read-only config dir tests need a non-root user)"
+  PASS=$((PASS + 1))
+fi
+# an error nobody handles still ends as one line (here: the outbox is a directory)
+fresh_machine j3C >/dev/null
+tx j3C init --peer user@host --name a >/dev/null 2>&1
+rm -f "$T/j3C/outbox.jsonl"
+mkdir "$T/j3C/outbox.jsonl"
+run_bounded 10 "$T/j3C.out" tx j3C outbox
+j3_rc=$?
+ok "an unhandled system call error exits 1" test "$j3_rc" = "1"
+ok "an unhandled system call error is one telex: line" test "$(grep -c '' "$T/j3C.out")" = "1" -a "$(grep -c '^telex: ' "$T/j3C.out")" = "1"
+fails "an unhandled system call error has no backtrace" grep -qE 'bin/telex:|\.rb:[0-9]' "$T/j3C.out"
+# a closed stdout is quiet, and nothing was marked read
+cp_seed j3E 4000 0
+j3_pipe() { { tx j3E recv 2>"$T/j3E.err"; echo $? >"$T/j3E.rc"; } | head -1 >/dev/null; }
+run_bounded 30 "$T/j3E.pipe" j3_pipe
+ok "recv into a closed pipe exits 1" test "$(cat "$T/j3E.rc" 2>/dev/null)" = "1"
+ok "recv into a closed pipe prints nothing on stderr" test ! -s "$T/j3E.err"
+ok "recv into a closed pipe leaves everything unread" test "$(cat "$T/j3E/state")" = "0" -a "$(tx j3E recv 2>&1 | grep -c '^── from')" = "4000"
+
+# ---- J4: the hook reports the fatal error line, whatever the stderr encoding
+j4_stub() { # NAME BODY: a `telex` on its own PATH directory, and a config for it
+  mkdir -p "$T/$1/bin" "$T/$1/home"
+  printf '{}' >"$T/$1/home/config.json"
+  printf '#!/bin/sh\n%s\n' "$2" >"$T/$1/bin/telex"
+  chmod +x "$T/$1/bin/telex"
+}
+j4_hook() { echo '{}' | TELEX_HOME="$T/$1/home" PATH="$T/$1/bin:$PATH" python3 "$ROOT/bin/telex_hook.py"; }
+j4_ctx() { python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"])' 2>/dev/null; }
+j4_stub j4a "printf 'telex: skipping unreadable inbox line 1\\n' >&2; printf 'telex: cannot use /x/state: boom\\n\\n' >&2; exit 1"
+j4_out="$(j4_hook j4a)"
+j4_rc=$?
+ok "[hook] a warning before the fatal error: exits 0" test "$j4_rc" = "0"
+ok "[hook] a warning before the fatal error: the context carries the last stderr line" grep -q 'cannot use /x/state: boom' <<<"$(j4_ctx <<<"$j4_out")"
+fails "[hook] a warning before the fatal error: the context does not carry the first line" grep -q 'skipping unreadable' <<<"$(j4_ctx <<<"$j4_out")"
+j4_stub j4b "printf '\\377\\376 bad bytes\\n' >&2; exit 1"
+j4_out="$(j4_hook j4b)"
+j4_rc=$?
+ok "[hook] non-UTF-8 stderr: exits 0" test "$j4_rc" = "0"
+ok "[hook] non-UTF-8 stderr: still reports the failure" grep -q 'bad bytes' <<<"$(j4_ctx <<<"$j4_out")"
+j4_stub j4c "printf '{\"id\":\"z\",\"from\":\"x\",\"at\":\"t\",\"type\":\"message\",\"body\":\"okbody\\377\"}\\n'"
+j4_out="$(j4_hook j4c)"
+ok "[hook] non-UTF-8 stdout: the message is still surfaced" grep -q 'okbody' <<<"$(j4_ctx <<<"$j4_out")"
+j4_stub j4d "exit 1"
+ok "[hook] a failure with no stderr stays silent" test -z "$(j4_hook j4d)"
+if [ "$(id -u)" != 0 ]; then
+  cp_seed j4R 2 0
+  printf '%s\n' garbage '{"id":"k1","from":"x","at":"t","type":"message","body":"K1"}' >"$T/j4R/inbox.jsonl"
+  : >"$T/j4R/state.lock"
+  chmod 500 "$T/j4R"
+  j4_out="$(echo '{}' | TELEX_HOME="$T/j4R" PATH="$ROOT/bin:$PATH" python3 "$ROOT/bin/telex_hook.py")"
+  chmod 700 "$T/j4R"
+  ok "[hook] real telex, warning then fatal: the context names the fatal error" grep -q 'cannot use' <<<"$(j4_ctx <<<"$j4_out")"
+  fails "[hook] real telex, warning then fatal: the context is not the warning" grep -q 'skipping unreadable' <<<"$(j4_ctx <<<"$j4_out")"
+else
+  echo "ok   (skipped: the real-telex hook test needs a non-root user)"
+  PASS=$((PASS + 1))
+fi
+
+# ---- J7: the docs say what the code does
+fails "hook docstring no longer says any failure just means no context" grep -q 'any failure just means' "$ROOT/bin/telex_hook.py"
+ok "README says the hook reports a recv failure" grep -q 'If `recv` itself fails' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "README flush description mentions the unreadable-lines suffix" grep -q 'unreadable line(s) kept' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "SKILL.md says a queued-behind warning means a delivery here failed" grep -q 'a delivery in this process failed' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
+ok "README says send and chat queue their message on exit 127" grep -q 'message queued' <(tr -s ' \n' ' ' <"$ROOT/README.md")
+ok "SKILL.md says send queues its message on exit 127" grep -q 'message queued' <(tr -s ' \n' ' ' <"$ROOT/claude-integration/SKILL.md")
+fails "README no longer says send does not queue on exit 127" grep -q '`send` does not queue' "$ROOT/README.md"
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29"
 # parts that take longest start first
-SLOW_FIRST="p25 p26 p27 p22 p21 p02 p17 p18 p19 p15 p13 p10"
+SLOW_FIRST="p21 p02 p24 p17 p22 p15 p19 p28 p29 p25 p26 p27 p13 p10"
 
 if [ -n "$PART" ]; then
   "part_$PART"
@@ -2184,14 +2412,22 @@ reap() { # count running parts, killing those over the time limit
     if [ $((SECONDS - run_starts[i])) -ge "$PART_TIMEOUT" ]; then
       : >"$T/timeout.${run_parts[$i]}"
       kill_group "${run_pids[$i]}"
+      kill_recorded_groups "$T/${run_parts[$i]}"
       wait "${run_pids[$i]}" 2>/dev/null
     else
       RUNNING=$((RUNNING + 1))
     fi
   done
 }
-cleanup_groups() { local pid; for pid in "${run_pids[@]}"; do alive "$pid" && kill_group "$pid"; done; }
+cleanup_groups() {
+  local i
+  for i in "${!run_pids[@]}"; do
+    alive "${run_pids[$i]}" && kill_group "${run_pids[$i]}"
+    kill_recorded_groups "$T/${run_parts[$i]}"
+  done
+}
 trap 'cleanup_groups; rm -rf "$T"' EXIT
+trap 'exit 143' TERM INT
 for p in $order; do
   reap
   while [ "$RUNNING" -ge "$JOBS" ]; do sleep 0.1; reap; done

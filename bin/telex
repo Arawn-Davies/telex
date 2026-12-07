@@ -90,8 +90,14 @@ rescue SystemCallError => e
 end
 
 def save_config(cfg)
-  ensure_config_dir
+  begin
+    ensure_config_dir
+  rescue SystemCallError => e
+    die "cannot use #{CONFIG_DIR}: #{e.message}"
+  end
   File.write(CONFIG_FILE, JSON.pretty_generate(cfg), perm: 0o600)
+rescue SystemCallError => e
+  die "cannot use #{CONFIG_FILE}: #{e.message}"
 end
 
 # Name of the temp file written next to DEST before it is renamed into place.
@@ -439,18 +445,25 @@ rescue SystemCallError
   [nil, ""]
 end
 
+# Raised by `deliver` when the peer cannot find the remote command (exit 127).
+# `main` turns it into a one-line error; `send` first makes sure its own message
+# is queued and says so in the error.
+class RemoteCommandMissing < StandardError; end
+
 # Pipes the envelope to `ssh <peer> <remote_cmd> ingest`.
 # Returns :delivered, :unreachable (queue it) or :remote_error (queue it;
-# the first line of the remote stderr has been warned). Exit 127 dies.
+# the first line of the remote stderr has been warned). Exit 127 raises
+# RemoteCommandMissing.
 def deliver(envelope, cfg)
   status, stderr = run_ssh(ssh_argv(cfg), envelope.to_json)
   case status
   when 0 then :delivered
   when nil, 255 then :unreachable
   when 127
-    die "remote command not found on #{cfg["peer"]} — set remote_cmd to the full path of telex on the peer: " \
-        "re-run telex init with the same --peer, --name and --ssh-opt options as before plus " \
-        "--remote-cmd /path/to/telex, or edit remote_cmd in #{CONFIG_FILE}"
+    raise RemoteCommandMissing,
+          "remote command not found on #{cfg["peer"]} — set remote_cmd to the full path of telex on the peer: " \
+          "re-run telex init with the same --peer, --name and --ssh-opt options as before plus " \
+          "--remote-cmd /path/to/telex, or edit remote_cmd in #{CONFIG_FILE}"
   else
     first = one_line(stderr.to_s.scrub("?").lines.first.to_s.strip)
     warn "telex: #{cfg["peer"]} ingest failed (exit #{status})#{first.empty? ? "" : ": #{first}"}"
@@ -631,15 +644,26 @@ end
 # or :busy (another process is flushing and will deliver it).
 def send_in_order(envelope, cfg)
   blocked = false
+  queued = false
   with_flush_lock do |locked|
     if !locked
       queue_outbox(envelope)
+      queued = true
     elsif outbox_pending.positive?
       queue_outbox(envelope)
+      queued = true
       _, blocked = drain_outbox(cfg, quiet: true)
     else
       blocked = deliver(envelope, cfg) != :delivered
-      queue_outbox(envelope) if blocked
+      if blocked
+        queue_outbox(envelope)
+        queued = true
+        # Entries queued by other processes while this attempt was in flight sit
+        # ahead of the message now, and nobody has tried them (they found the lock
+        # busy and left): drain, so that only a head that actually failed here
+        # leaves the process blocked.
+        _, blocked = drain_outbox(cfg, quiet: true) if outbox_ahead_of(envelope["id"]).to_i.positive?
+      end
     end
   end
   _, blocked = drain_after_unlock(cfg, quiet: true) unless blocked
@@ -648,6 +672,9 @@ def send_in_order(envelope, cfg)
   return :busy unless blocked
 
   ahead.positive? ? [:behind, ahead] : :failed
+rescue RemoteCommandMissing => e
+  queue_outbox(envelope) unless queued
+  raise RemoteCommandMissing, "#{e.message} — message queued [#{envelope["id"]}]"
 end
 
 # --- send -----------------------------------------------------------------
@@ -720,7 +747,16 @@ def cmd_send(args)
 
   # `send_in_order` keeps delivery in order: see there.
   peer_cfg = cfg.merge("peer" => peer)
-  result = override ? deliver(envelope, peer_cfg) : send_in_order(envelope, peer_cfg)
+  result =
+    if override
+      begin
+        deliver(envelope, peer_cfg)
+      rescue RemoteCommandMissing => e
+        raise RemoteCommandMissing, "#{e.message} — message not sent"
+      end
+    else
+      send_in_order(envelope, peer_cfg)
+    end
 
   if result == :delivered
     puts "sent (#{type}) to #{peer} [#{envelope["id"]}] (#{body.bytesize} bytes)"
@@ -1278,4 +1314,16 @@ def main
   end
 end
 
-main
+# Last resort: a system call error nobody handled is one line, not a backtrace.
+# A closed stdout (`telex recv | head -1`) is quiet; ^C is the shell's 130.
+begin
+  main
+rescue RemoteCommandMissing => e
+  die e.message
+rescue Errno::EPIPE
+  exit 1
+rescue SystemCallError => e
+  die e.message
+rescue Interrupt
+  exit 130
+end
