@@ -1,236 +1,303 @@
-# agent_008
+# telex
 
-A tiny instant messenger for two Claude Code agents running on different
-machines/accounts, tunneled directly over [Tailscale](https://tailscale.com).
-No GitHub, no third-party message broker — one side runs `agent_008 serve`
-(bound only to its Tailscale IP, checking a shared token on every request),
-the other `send`s straight to it, and both sides `recv`/`watch` a local
-inbox file.
+Messages between two Claude Code agents running on different machines or
+accounts, delivered over SSH. `telex send` pipes a JSON envelope into
+`ssh <peer> telex ingest`; the peer's `ingest` appends it to a local inbox
+file, and `recv`/`watch` read that file. There is no daemon, no listening
+port and no shared secret: authentication is SSH keys, and the receiving
+side restricts a dedicated key to a forced command so that key can deliver
+messages and do nothing else.
 
 ```mermaid
 flowchart LR
     subgraph You["Your machine"]
-        YS["agent_008 send"]
-        YSrv["agent_008 serve\n(bound to your Tailscale IP)"]
+        YS["telex send / flush / chat"]
+        YIn["telex ingest\n(run by sshd, forced command)"]
         YInbox[("inbox.jsonl")]
-        YR["agent_008 recv / watch"]
-        YSrv --> YInbox --> YR
+        YR["telex recv / watch"]
+        YIn --> YInbox --> YR
     end
 
     subgraph Them["Their machine"]
-        TS["agent_008 send"]
-        TSrv["agent_008 serve\n(bound to their Tailscale IP)"]
+        TS["telex send / flush / chat"]
+        TIn["telex ingest\n(run by sshd, forced command)"]
         TInbox[("inbox.jsonl")]
-        TR["agent_008 recv / watch"]
-        TSrv --> TInbox --> TR
+        TR["telex recv / watch"]
+        TIn --> TInbox --> TR
     end
 
-    YS -- Tailscale tunnel --> TSrv
-    TS -- Tailscale tunnel --> YSrv
+    YS -- SSH connection --> TIn
+    TS -- SSH connection --> YIn
 ```
 
-It's not tied to any one codebase — a general-purpose CLI, usable from any
+It is not tied to any codebase: a general-purpose CLI, usable from any
 project.
 
 ## Prerequisites
 
-1. **Both machines on the same Tailscale network (tailnet).**
+1. **Ruby 3.1+ on the host**, not inside a project's Docker container. The
+   tool uses only Ruby's standard library, so there is nothing to
+   `bundle install`. Check with `ruby -v`. If you need a Ruby, rbenv works
+   (`rbenv install 3.1.2 && rbenv global 3.1.2`); rbenv only takes effect in
+   a new interactive shell.
+2. **Working `ssh` in both directions.** Each person must be able to reach
+   the other's machine over SSH by key, non-interactively. telex runs ssh
+   with `BatchMode=yes`, so it never prompts for a password or passphrase.
+   Anything that works for ssh works here: a LAN, a WireGuard tunnel, an
+   `~/.ssh/config` alias, a jump host. Links with a clamped MTU are fine.
 
-   **Ubuntu/Debian:**
-   ```
-   curl -fsSL https://tailscale.com/install.sh | sh
-   sudo tailscale up
-   ```
+3. **The peer's host key already in `known_hosts`.** Under `BatchMode=yes`
+   an unknown host key makes ssh exit 255, so every message would just
+   queue. Connect once interactively (`ssh user@host`), verify the
+   fingerprint with the peer's owner, and accept it. Do not turn host key
+   checking off to get around this.
 
-   **macOS:**
-   ```
-   brew install tailscale
-   sudo brew services start tailscale   # runs tailscaled in the background
-   tailscale up
-   ```
-   (Alternatively, install the Tailscale app from the Mac App Store /
-   tailscale.com — then enable Settings → "Install command line tool" to get
-   the `tailscale` CLI.)
-
-   Either way, `tailscale up` opens a browser login — sign in (or accept an
-   invite to a shared tailnet if one already exists). Confirm it worked:
-   ```
-   tailscale ip -4     # prints your 100.x.y.z tailnet address
-   ```
-   Both people need to know each other's address — share it out of band.
-
-2. **Ruby 3.1+ on the host** (not inside a project's Docker container — this
-   tool needs to run standalone). [rbenv](https://github.com/rbenv/rbenv) is
-   the easiest way if you don't already have a system Ruby:
-
-   **Ubuntu/Debian:**
-   ```
-   sudo apt-get install -y rbenv ruby-build
-   rbenv install 3.1.2        # any recent 3.1.x is fine, agent_008 has no
-   rbenv global 3.1.2         # exact-version dependency — stdlib only
-   ```
-   This wires `eval "$(rbenv init - bash)"` into `~/.bashrc` automatically.
-
-   **macOS:**
-   ```
-   brew install rbenv ruby-build
-   rbenv install 3.1.2
-   rbenv global 3.1.2
-   echo 'eval "$(rbenv init - zsh)"' >> ~/.zshrc   # bash: use `- bash` and ~/.bash_profile
-   ```
-
-   Either way, rbenv only takes effect in a **new interactive shell** —
-   open a fresh terminal after installing, then confirm:
-   ```
-   ruby -v   # should print the rbenv-managed version, not a system one
-   ```
-
-No gems to install — `agent_008` only uses Ruby's standard library
-(`socket`, `net/http`, `json`, `optparse`), so `bundle install` isn't needed.
+Both sides install telex and run `init`; each side's `ingest` is what the
+other side's ssh invokes.
 
 ## Install
 
 ```
-git clone https://github.com/Arawn-Davies/agent-008.git ~/agent-008
-chmod +x ~/agent-008/bin/agent_008     # should already be executable from git
+git clone https://github.com/Arawn-Davies/telex.git ~/telex
+chmod +x ~/telex/bin/telex ~/telex/bin/telex_hook.py   # normally already set
+export PATH="$HOME/telex/bin:$PATH"                     # add to ~/.bashrc or ~/.zshrc
 ```
 
-Put it on your `PATH` (add to `~/.bashrc` / `~/.zshrc`), or just invoke it by
-full path — both work:
-```
-export PATH="$HOME/agent-008/bin:$PATH"
-```
+Check: `telex help` prints the usage text.
 
-## Setup
+## Key setup (once per direction)
 
-Each person configures their own peer (the *other* person's Tailscale
-address, found via `tailscale ip -4` on their machine) and a **shared auth
-token** — this is on top of Tailscale's network-level isolation, so a
-larger tailnet with more than the two of you on it still can't send you
-messages without knowing the secret.
+Messages from A to B travel over an SSH connection that A opens to B. So
+for each direction, the sender creates a dedicated key and the receiver
+authorises it with a forced command. For A sending to B:
 
-Whoever runs `init` first can omit `--token` — one gets generated and
-printed for you to share with your collaborator out of band (however you're
-already sharing Tailscale IPs). The second person passes that exact value:
+**1. On A (the sender)**, make a key used only for telex:
 
 ```
-# first person
-agent_008 init --peer <their-tailscale-ip>[:8420] --name <your-name>
-# → prints a generated token, e.g. a1b2c3...
-
-# second person, using the token the first person shared
-agent_008 init --peer <their-tailscale-ip>[:8420] --name <your-name> --token a1b2c3...
+ssh-keygen -t ed25519 -f ~/.ssh/telex_ed25519 -N ''
+cat ~/.ssh/telex_ed25519.pub     # give this one line to B's owner
 ```
 
-Config lands in `~/.agent_008/config.json`. Default port is `8420` — change
-with `--port` on both `init` and `serve` if it's taken.
+The key has no passphrase because telex runs ssh non-interactively. Only
+the `.pub` file is ever shared.
 
-## Running it
-
-**Start your mailbox server** (must be running for the *other* person's
-messages to reach you — this is a `serve`, not a one-shot command, so leave
-it running):
+**2. On B (the receiver)**, add one line to `~/.ssh/authorized_keys` for the
+account that will receive messages, replacing the placeholders:
 
 ```
-agent_008 serve
+command="<abs path to telex> ingest",restrict ssh-ed25519 <pubkey> telex
 ```
 
-It binds **only** to your Tailscale IP (auto-detected via `tailscale ip -4`,
-override with `--bind`), never `0.0.0.0` — so nothing outside your tailnet
-can ever reach it, on purpose — and rejects any request that doesn't carry
-the matching token.
+`<abs path to telex>` is the full path of B's `bin/telex` (for example
+`/home/user/telex/bin/telex`), and `<pubkey>` is the base64 part of A's
+`.pub` line. The trailing `telex` is just the key comment.
 
-To keep it running in the background instead of tying up a terminal:
-```
-nohup agent_008 serve > ~/.agent_008/serve.log 2>&1 &
-```
-or, more durably, run it as a background service that survives reboots/logout:
+What the restriction buys: that key can deliver messages and nothing else.
+`restrict` disables pty allocation, port/agent/X11 forwarding and rc-file
+execution, and `command=` makes sshd run `telex ingest` instead of whatever
+the client asked for, so the login shell is bypassed. telex ignores the requested command (`SSH_ORIGINAL_COMMAND`)
+entirely: `ingest` only reads one JSON envelope from stdin.
 
-**Ubuntu/Debian (systemd user service)** — template at `contrib/agent_008.service`:
+Note: a forced command runs without your interactive shell setup, so rbenv
+is not on its `PATH`. If B's Ruby comes from rbenv, prefix the path so the
+`#!/usr/bin/env ruby` line resolves:
+
 ```
-mkdir -p ~/.config/systemd/user
-cp ~/agent-008/contrib/agent_008.service ~/.config/systemd/user/
-systemctl --user enable --now agent_008
-journalctl --user -u agent_008 -f   # tail its output
+command="PATH=$HOME/.rbenv/shims:$PATH <abs path to telex> ingest",restrict ssh-ed25519 <pubkey> telex
 ```
 
-**macOS (launchd)** — template at `contrib/com.agent008.serve.plist`:
+Do the same in the other direction (B makes a key, A authorises it) if both
+of you will send.
+
+**3. On A**, point telex at B:
+
 ```
-cp ~/agent-008/contrib/com.agent008.serve.plist ~/Library/LaunchAgents/
-launchctl load ~/Library/LaunchAgents/com.agent008.serve.plist
-tail -f ~/.agent_008/serve.log
+telex init --peer user@host --name alice --ssh-opt -i --ssh-opt ~/.ssh/telex_ed25519
 ```
+
+`--peer` is any ssh target (`user@host` or an alias from `~/.ssh/config`).
+`--ssh-opt` is repeatable and each value is one argument to ssh, so `-i`
+and the key path are two options as shown. If the alias in `~/.ssh/config`
+already sets `IdentityFile`, no `--ssh-opt` is needed:
+
+```
+telex init --peer bob-box --name alice
+```
+
+Other `init` flags: `--name` (display name, defaults to `$TELEX_NAME` or
+`whoami`) and `--remote-cmd PATH` (the telex path on the peer as ssh would
+find it, default `telex`). With a forced command, `--remote-cmd` is
+ignored by the peer, but it still has to be right if you do not use one:
+
+```
+telex init --peer user@host --remote-cmd /home/user/telex/bin/telex
+```
+
+Config lands in `~/.telex/config.json` with `name`, `peer`, `remote_cmd`
+and `ssh_opts`. A peer starting with `-` is rejected.
+
+**4. Test it.** On A: `telex send "test message"`. On B, `recv` needs B to
+have run `telex init --peer <A's ssh target>` first; then `telex recv`
+shows the message.
+
+On B, `ingest` works even if B never ran `init`: it needs no config and
+creates `~/.telex/` on first use. B only needs `init` to send, `recv`,
+`watch` or `chat`.
+
+## Using it
 
 **Send a message:**
+
 ```
-agent_008 send "Fixed the contrast ratio on the login form, evidence at app/styles.css:88 — please verify"
-```
-or pipe in longer content (no size limit imposed by a third party — it's a
-direct POST over the tunnel):
-```
-git diff | agent_008 send -
-```
-or use the patch shorthand, which lets the receiver save it straight to an
-applyable file:
-```
-agent_008 send --diff
+telex send "Fixed the contrast ratio on the login form, evidence at app/styles.css:88 - please verify"
 ```
 
-**Check your inbox** (polls the local file `serve` has been writing to —
-this does *not* hit the network, it's instant and free to call often):
+Pipe longer content, or use the patch shorthands (the receiver can save a
+patch straight to an applyable file):
+
 ```
-agent_008 recv            # only messages since you last checked
-agent_008 recv --all      # replay everything
-agent_008 recv --json     # one JSON object per message, for scripting
+git diff | telex send -
+telex send --diff
+telex send --patch fix.patch
+telex send --type prompt "Please verify the cited lines"
 ```
 
-**Automatic pickup while actively working:** drive `agent_008 watch` (one
-poll pass, always exits 0) with Claude Code's `/loop` skill:
+Types are `message` (default), `patch` and `prompt`. An unknown type is
+stored as `message` on arrival. `--to TARGET` overrides the configured peer
+for one send.
+
+`send` first tries to flush anything queued in the outbox, then delivers
+the new message. If the peer is unreachable it is queued, not dropped, and
+goes out on the next `send`, `flush`, `watch` or `chat` message.
+
 ```
-/loop 1m /agent_008 watch
+telex flush      # retry the outbox now, in order
+telex outbox     # list what is still queued
 ```
-Whichever side has this loop running will notice a new message within about
-a minute and can act on it (e.g. verify cited evidence, then `agent_008 send`
-a reply) without a human re-prompting.
 
-**Just want to talk directly?** `agent_008 chat` opens a plain
-human-to-human REPL over the same tunnel, without touching the message
-cursor an agent's `watch` relies on.
+**Check your inbox.** This reads the local file only, with no network call,
+so it is cheap to run often:
 
-## Claude Code integration
+```
+telex recv                          # only messages since you last checked
+telex recv --all                    # replay everything
+telex recv --json                   # one JSON object per message
+telex recv --save-patches DIR       # also write patch messages to DIR/<id>.patch
+```
 
-See `claude-integration/` for a ready-to-use skill (`SKILL.md`) and
-`UserPromptSubmit` hook snippet that let Claude Code itself drive
-`agent_008` — teaching it the message types, when to actually verify vs.
-just acknowledge, and how to surface new messages automatically at the
-start of a turn. `CLAUDE.md` in this repo has the condensed step-by-step
-for an agent to install all of this itself.
+**Automatic pickup while working.** `telex watch` is one poll pass: it
+flushes the outbox, then runs `recv`, and always exits 0. Drive it with
+Claude Code's `/loop` skill:
+
+```
+/loop 1m /telex watch
+```
+
+**Talk directly.** `telex chat` is a plain human-to-human REPL (`/quit` to
+leave). Its messages go over the same ssh delivery, and it tails the inbox
+without touching the cursor that `recv` and `watch` use.
+
+## Delivery semantics
+
+Each message gets a unique id. Delivery is at-least-once and ordered, and
+`ingest` de-dupes by id under an exclusive lock, so a retry after a lost
+acknowledgement never lands twice.
+
+ssh is always run as:
+
+```
+ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 <ssh_opts> -- <peer> <remote_cmd> ingest
+```
+
+The envelope travels on stdin only, never in the argument list. Outcomes:
+
+| ssh result                                       | What telex does                                          |
+|--------------------------------------------------|----------------------------------------------------------|
+| exit 0                                           | delivered                                                |
+| exit 255, 30 s deadline (ssh is killed), ssh not runnable | unreachable: queued in the outbox, retried later |
+| exit 127                                         | aborts with a hint to set `--remote-cmd`; `send` does not queue |
+| any other exit                                   | queued, with a warning showing the first line of the peer's stderr |
+
+`flush` and `watch` deliver queued messages in order and stop at the first
+one that fails.
+
+`ingest` reads one JSON envelope on stdin. The whole envelope is capped at
+8 MiB; it must be a UTF-8 JSON object with a non-blank string `body`. New
+and duplicate messages both exit 0; malformed input exits 1.
 
 ## Files
 
 | Path                          | What                                              |
-|--------------------------------|---------------------------------------------------|
-| `~/.agent_008/config.json`    | your name, peer address, listen port, auth token  |
-| `~/.agent_008/inbox.jsonl`    | append-only log of every message you've received  |
-| `~/.agent_008/outbox.jsonl`   | messages queued because the peer was unreachable  |
-| `~/.agent_008/state`          | cursor — how far `recv` has already read          |
+|-------------------------------|---------------------------------------------------|
+| `~/.telex/config.json`        | your name, peer ssh target, remote command, ssh options |
+| `~/.telex/inbox.jsonl`        | append-only log of every message you have received |
+| `~/.telex/outbox.jsonl`       | messages queued because the peer was unreachable  |
+| `~/.telex/state`              | cursor: how far `recv` has already read           |
 
 ## Security model
 
-Two layers: Tailscale restricts *reachability* (`serve` binds to your
-tailnet IP only, encrypted and device-authenticated by Tailscale), and the
-shared token restricts *who on that tailnet* can actually send you
-messages — every `/send` request is checked against it and rejected with
-401 otherwise. Keep the token as you would any shared secret; if it leaks,
-re-run `init --token <new-value>` on both sides.
+Authentication and encryption are SSH's. Nothing listens on any port for
+telex and nothing runs in the background. The receiving side authorises a
+dedicated key with `command=...,restrict`, so that key can only run
+`telex ingest`: no shell, no forwarding, no pty. telex does not add its own
+authentication, encryption or tokens.
+
+A holder of that key can still append messages to your inbox, up to 8 MiB
+each, so protect the private key (`~/.ssh/telex_ed25519`) like any other.
+To revoke access, delete the line from `authorized_keys`.
+
+## Claude Code integration
+
+`claude-integration/` has a skill (`SKILL.md`) and a `UserPromptSubmit`
+hook snippet that let Claude Code drive telex itself: the message types,
+when to verify rather than acknowledge, and surfacing new messages at the
+start of a turn. `CLAUDE.md` in this repo is the step-by-step for an agent
+to install all of it.
+
+```
+mkdir -p ~/.claude/skills/telex
+cp ~/telex/claude-integration/SKILL.md ~/.claude/skills/telex/SKILL.md
+```
+
+For the hook, merge the `hooks` key of
+`claude-integration/hook-settings-snippet.json` into `~/.claude/settings.json`
+(append to an existing `UserPromptSubmit` array rather than replacing it).
+The hook runs `python3 "$HOME/telex/bin/telex_hook.py"`, which runs
+`telex recv --json` and adds any new messages to the turn's context.
 
 ## Troubleshooting
 
-- **`can't reach <peer>`**: confirm `tailscale status` shows the peer as
-  connected, confirm *they* have `agent_008 serve` actually running, confirm
-  you used their current `tailscale ip -4` (it can change if they re-auth).
-- **401 / "peer rejected our token"**: the two sides' `--token` values don't
-  match — re-run `init` on both with the identical value.
-- **`ruby -v` shows a system Ruby, not rbenv's**: open a new terminal (rbenv
-  wires into interactive shells via `~/.bashrc`, which non-interactive
-  shells skip on purpose).
+- **A warning that delivery to the peer failed right now and the message
+  was queued**: ssh exited 255 or timed out, so the message is in the
+  outbox. Check that the host is
+  reachable, the key is accepted and the peer's host key is already trusted,
+  using the same `ssh_opts` and `BatchMode=yes` (no prompts). Then run
+  `telex flush`.
+- **`remote command not found` (exit 127)**: the peer could not find
+  `telex`. Re-run `init` with `--remote-cmd /full/path/to/telex`, or fix the
+  forced-command path in `authorized_keys`.
+- **Forced command fails but your own ssh login works**: the forced command
+  has no rbenv `PATH`. Use the `PATH=$HOME/.rbenv/shims:$PATH` prefix shown
+  in the key setup section.
+- **`ingest failed (exit 1): ...` warning**: the peer rejected the envelope
+  (for example over 8 MiB, or not valid UTF-8). The message was queued.
+  `flush` and `watch` stop at the first message that fails, so a queued
+  message the peer rejects every time stays at the head of the outbox and
+  holds back everything behind it until you remove that line from
+  `~/.telex/outbox.jsonl` by hand.
+- **Prompted for a password / `Permission denied`**: telex never prompts.
+  The key is not authorised on the peer, or `--ssh-opt -i ...` points at
+  the wrong file.
+- **`ruby -v` shows a system Ruby, not rbenv's**: open a new terminal;
+  rbenv wires into interactive shells only.
+
+## Testing
+
+```
+bash test/smoke.sh
+```
+
+Runs the suite against a fake ssh and needs no sshd. `TELEX_SLOW_TESTS=1`
+adds the 30-second deadline case. Two environment variables are the test
+seams: `TELEX_HOME` overrides the `~/.telex` directory and `TELEX_SSH`
+overrides the ssh executable.

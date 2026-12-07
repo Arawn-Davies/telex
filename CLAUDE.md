@@ -1,127 +1,152 @@
-# CLAUDE.md — agent_008 self-install
+# CLAUDE.md - telex self-install
 
 If you (an AI coding agent) have been pointed at this repo and asked to
-"set up agent_008" or "install this," work through the steps below in
-order. Each has a verification check — don't move to the next step until
-the current one's check passes. Full human-readable docs are in
-`README.md`; this file is the condensed, do-it-now version for an agent
-driving the install itself. Ask the user (don't guess) wherever a step says
-to.
+"set up telex" or "install this," work through the steps below in order.
+Each has a verification check; don't move to the next step until the
+current one passes. `README.md` is the full human-readable documentation;
+this file is the condensed, do-it-now version.
 
-## 0. Figure out the OS
+Rules that apply to every step:
 
-`uname -s` → `Linux` or `Darwin`. Steps below branch on this.
+- Never edit the peer machine or any machine other than this one. Where the
+  peer needs a change, show the owner the exact text and let them apply it.
+- Generating a key and editing any `authorized_keys` file need the owner's
+  explicit go-ahead first. Ask, then wait.
+- Never print, copy or paste a private key. The `.pub` file is the only
+  key material that is ever shown or shared.
+- Don't install system packages unless the owner says so for that package.
+- Ask the owner rather than guess wherever a step says to.
 
-## 1. Tailscale
+## 1. Check that ssh works
 
-Check: `command -v tailscale && tailscale status`.
+Check: `command -v ssh`. Then **ask the owner for the peer's ssh target**
+(`user@host` or an `~/.ssh/config` alias). You cannot discover it yourself.
 
-If missing, install it:
-- Linux: `curl -fsSL https://tailscale.com/install.sh | sh` (needs sudo —
-  ask the user to run it themselves if you can't sudo non-interactively).
-- macOS: `brew install tailscale && sudo brew services start tailscale`.
+telex runs ssh non-interactively, so authentication must be by key. Once the
+owner has confirmed the key setup in step 4, the check is that
+`ssh -o BatchMode=yes -o ConnectTimeout=5 <peer> true </dev/null` does
+not prompt. Until then, a failure here is expected.
 
-Then: `tailscale up`. **This opens a browser login — you cannot complete
-this step yourself.** Tell the user to run `tailscale up` and finish the
-login, then continue once `tailscale ip -4` prints an address.
+The peer's host key must already be in `known_hosts`: under BatchMode an
+unknown host key makes ssh exit 255 and messages just queue. If it is not,
+ask the owner to connect once interactively and verify the fingerprint
+themselves. Never suggest `StrictHostKeyChecking=no` or `accept-new`.
 
-**Ask the user for the peer's Tailscale IP** (their collaborator's
-`tailscale ip -4` output) — you have no way to discover it yourself.
+## 2. Check Ruby 3.1+ on the host
 
-## 2. Ruby 3.1+ on the host (not inside a project's Docker container)
+Check: `ruby -v` shows 3.1 or newer from a real interactive shell. If it
+doesn't, tell the owner and let them choose how to install one (rbenv is
+the usual way; see `README.md`). rbenv only takes effect in a new
+interactive shell, so when testing in this session prepend
+`~/.rbenv/shims` to `PATH` rather than relying on shell rc files.
 
-Check: `ruby -v` shows 3.1+ from a real interactive shell. If there's no
-system Ruby and no rbenv:
-- Linux: `sudo apt-get install -y rbenv ruby-build` (needs sudo — same
-  caveat as above).
-- macOS: `brew install rbenv ruby-build`.
+## 3. This repo and PATH
 
-Then: `rbenv install 3.1.2 && rbenv global 3.1.2` (any recent 3.1.x is
-fine — this app is stdlib-only, no gem/version sensitivity). Confirm
-`rbenv init` got added to `~/.bashrc` (Linux) or `~/.zshrc` (macOS) — it's
-usually automatic, add it if not. **rbenv only takes effect in a new
-interactive shell** — when testing subsequent steps yourself in this
-session, prepend `~/.rbenv/shims` to `PATH` explicitly rather than relying
-on shell rc files, since non-interactive shells skip them.
+If you're not already in a clone, clone it:
+`git clone https://github.com/Arawn-Davies/telex.git ~/telex`.
 
-## 3. This repo + PATH
+Verify `~/telex/bin/telex` and `~/telex/bin/telex_hook.py` are executable
+(`git ls-files -s bin`, modes 100755). With the owner's agreement, add
+`~/telex/bin` to `PATH` in their shell rc file if it isn't already.
 
-If you're not already running from a clone of this repo, clone it:
-`git clone https://github.com/Arawn-Davies/agent-008.git ~/agent-008`.
+Verify: `telex help` prints the usage text.
 
-Confirm `chmod +x ~/agent-008/bin/agent_008 ~/agent-008/bin/agent_008_hook.py`
-(should already be executable from git, verify with `git ls-files -s`).
+## 4. Make the dedicated key and show the owner the authorized_keys line
 
-Add `~/agent-008/bin` to `PATH` in the user's shell rc file
-(`~/.bashrc`/`~/.zshrc`) if it isn't already.
+**Ask for the owner's go-ahead before generating the key.** If they agree,
+and `~/.ssh/telex_ed25519` does not already exist:
 
-## 4. Configure agent_008
-
-**Ask the user for:** the peer's Tailscale IP (from step 1), what name
-they want to go by, and **the shared auth token** — whichever of the two
-people sets up first should omit `--token` (one gets generated) and read
-it back out to share with the other person out of band; the second person
-passes that exact value with `--token`. Then:
 ```
-~/.rbenv/shims/ruby ~/agent-008/bin/agent_008 init --peer <peer-ip>:8420 --name <name> [--token <shared-token>]
-```
-Verify: `cat ~/.agent_008/config.json` shows the right peer/name/token.
-
-## 5. Start `serve`, persistently
-
-A foreground `agent_008 serve` only lasts as long as the terminal does —
-install it as a real background service instead:
-
-- **Linux (systemd user service):**
-  ```
-  mkdir -p ~/.config/systemd/user
-  cp ~/agent-008/contrib/agent_008.service ~/.config/systemd/user/
-  systemctl --user enable --now agent_008
-  systemctl --user status agent_008   # verify: active (running)
-  ```
-
-- **macOS (launchd):** edit `~/agent-008/contrib/com.agent008.serve.plist`
-  first — replace every `/Users/YOURNAME` with the real home directory
-  (plists don't expand `~`), and confirm the ruby path with
-  `rbenv which ruby`. Then:
-  ```
-  cp ~/agent-008/contrib/com.agent008.serve.plist ~/Library/LaunchAgents/
-  launchctl load ~/Library/LaunchAgents/com.agent008.serve.plist
-  launchctl list | grep com.agent008.serve   # verify it's listed
-  ```
-
-Verify end-to-end: from the OTHER machine (or `--bind 127.0.0.1` locally
-for a quick self-test), `agent_008 send "install check"` should succeed,
-and this machine's `agent_008 recv` should show it. If it fails with a 401,
-the two sides' `--token` values don't match — re-run `init` with the
-correct shared value.
-
-## 6. Install the Claude Code integration (skill + hook)
-
-These make Claude Code itself use agent_008, not just the human on the CLI.
-
-**Skill** — copy it into place:
-```
-mkdir -p ~/.claude/skills/agent008
-cp ~/agent-008/claude-integration/SKILL.md ~/.claude/skills/agent008/SKILL.md
+ssh-keygen -t ed25519 -f ~/.ssh/telex_ed25519 -N ''
 ```
 
-**Hook** — merge `claude-integration/hook-settings-snippet.json`'s `hooks`
+Never overwrite an existing key. Then show the owner the line that must be
+added to `~/.ssh/authorized_keys` **on the peer machine**, with this key's
+public half filled in from `~/.ssh/telex_ed25519.pub` and the peer's real
+path to telex:
+
+```
+command="<abs path to telex> ingest",restrict ssh-ed25519 <pubkey> telex
+```
+
+Explain what it does: that key can deliver messages and nothing else (no
+shell, no forwarding, no pty), and telex ignores whatever command the
+client asked for. If the peer's Ruby comes from rbenv, a forced command runs
+without rbenv on its `PATH`, so the line may need the prefix
+`command="PATH=$HOME/.rbenv/shims:$PATH <abs path to telex> ingest",restrict ...`.
+
+You do not edit the peer's `authorized_keys` or touch the peer in any way;
+the owner (or the peer's owner) installs the line. If the same needs to
+happen in the other direction, that is the peer's owner's step on this
+machine, and editing this machine's `authorized_keys` also needs this
+owner's explicit go-ahead.
+
+Verify, once the owner says the line is installed (stdin is closed and
+the connection bounded so this cannot hang):
+
+```
+ssh -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes -i ~/.ssh/telex_ed25519 <peer> </dev/null
+```
+
+The forced command runs `telex ingest` with empty input, so a non-zero exit
+with an error from telex (it rejects empty input) means the key and command
+are in place. `Permission denied` means the line is not installed or not
+matching; a login prompt or shell output means the forced command is
+missing. Step 6 is the real end-to-end check.
+
+## 5. Configure telex
+
+Ask the owner what name they want to go by, then:
+
+```
+telex init --peer <peer> --name <name> --ssh-opt -i --ssh-opt ~/.ssh/telex_ed25519
+```
+
+Add `--remote-cmd /full/path/to/telex` only if the peer can't find `telex`
+on ssh's non-interactive `PATH` and no forced command is in use.
+
+Verify: `cat ~/.telex/config.json` shows the right `peer`, `name`,
+`remote_cmd` and `ssh_opts`. The file holds no secrets.
+
+## 6. Send a test message
+
+```
+telex send "telex install check"
+```
+
+Verify: it prints `sent (message) to <peer> ...`. On the peer, `telex recv`
+should show it. If it prints `queued` instead, ssh could not deliver (exit
+255 or timeout): recheck steps 1 and 4. If it aborts with "remote command
+not found", re-run `init` with `--remote-cmd`. Run `telex flush` after
+fixing it to send anything queued.
+
+## 7. Install the Claude Code integration (skill and hook)
+
+These make Claude Code itself use telex, not just the human on the CLI.
+Ask the owner before touching `~/.claude`.
+
+**Skill:**
+```
+mkdir -p ~/.claude/skills/telex
+cp ~/telex/claude-integration/SKILL.md ~/.claude/skills/telex/SKILL.md
+```
+
+**Hook:** merge `claude-integration/hook-settings-snippet.json`'s `hooks`
 key into `~/.claude/settings.json`. **Read the existing file first and
-merge, don't overwrite** — if it already has a `hooks.UserPromptSubmit`
-array, append this hook's object to that array rather than replacing it.
-If `~/.claude/settings.json` doesn't exist yet, the snippet file can be
-copied as-is.
+merge; never overwrite it.** If it already has a `hooks.UserPromptSubmit`
+array, append this hook's object to that array instead of replacing it. If
+`~/.claude/settings.json` doesn't exist yet, the snippet can be copied as
+is.
 
-Verify: `echo '{}' | python3 ~/agent-008/bin/agent_008_hook.py` should print
-nothing (no messages yet) without erroring.
+Verify: `echo '{}' | python3 ~/telex/bin/telex_hook.py` prints nothing when
+there are no new messages, without erroring.
 
-## 7. Tell the user what's left
+## 8. Tell the owner what's left
 
-You cannot do these — say so explicitly rather than trying:
-- If step 1's `tailscale up` login wasn't already done, it still needs
-  doing.
-- Actually talking to their collaborator to exchange Tailscale IPs and the
-  shared token, if that hasn't happened yet.
-- Starting a `/loop 1m /agent_008 watch` session is a per-session choice,
-  not part of install — mention it, don't start it unprompted.
+Say so explicitly rather than doing these yourself:
+
+- Installing the authorized_keys line on the peer (and the reverse
+  direction, if both of you will send).
+- Anything on the peer machine: its install, its `init`, its key.
+- Starting a `/loop 1m /telex watch` session is a per-session choice, not
+  part of install. Mention it; don't start it unprompted.

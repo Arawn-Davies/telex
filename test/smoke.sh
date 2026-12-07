@@ -331,6 +331,25 @@ assert h["command"]=="python3 \"$HOME/telex/bin/telex_hook.py\" 2>/dev/null"
 assert h["statusMessage"]=="Checking telex inbox..."
 ' "$ROOT/claude-integration/hook-settings-snippet.json"
 
+# docs: no removed or renamed terms anywhere, and every named command exists
+(cd "$ROOT" && grep -rniE 'agen[t]_?008|agen[t]-008|[t]ailscale|instan[t] messenger|[b]earer|share[d] token' --exclude-dir=.git --exclude-dir=superpowers --exclude-dir=.superpowers . >/dev/null 2>&1)
+docs_grep_rc=$?
+ok "repo has no removed or renamed terms (grep finds nothing)" test "$docs_grep_rc" = "1"
+
+docs_cmds="$(ruby -e '
+valid = ARGV[0].scan(/^  telex (\w+)/).flatten + ["help"]
+bad = []
+ARGV[1..].each do |f|
+  text = File.read(f)
+  spans = text.scan(/^```[^\n]*\n(.*?)^```/m).flatten
+  spans += text.gsub(/^```[^\n]*\n.*?^```/m, "").scan(/`([^`\n]+)`/).flatten
+  spans.each { |s| s.scan(/\btelex[ \t]+([a-z][\w-]*)/).flatten.each { |w| bad << "#{File.basename(f)}: #{w}" unless valid.include?(w) } }
+end
+puts bad.uniq
+' "$(tx a help 2>&1)" "$ROOT/README.md" "$ROOT/claude-integration/SKILL.md" 2>&1)"
+ok "every telex command named in README and SKILL.md exists in help" test -z "$docs_cmds"
+[ -n "$docs_cmds" ] && echo "$docs_cmds" | sed 's/^/     unknown: /'
+
 # ---- summary ---------------------------------------------------------------
 
 echo "$PASS passed, $FAIL failed"
