@@ -1,0 +1,1480 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# telex — messages between two Claude Code agents, delivered over SSH.
+# `send` pipes a JSON envelope into `ssh <peer> telex ingest`, which appends
+# it to the peer's local inbox; `recv`/`watch` just poll that local inbox.
+# SSH keys are the only authentication: nothing listens on any port and
+# nothing runs in the background.
+#
+# Delivery is at-least-once and ordered: every message gets a unique id;
+# `send` queues to a local outbox and retries (via `flush` or `watch`) if
+# the peer isn't reachable right now, instead of silently dropping it;
+# `ingest` de-dupes by id so a retried message never lands twice.
+
+# After INT or TERM (or any other signal Ruby raises) has unwound the stack, so
+# the ensure blocks have run: dies BY that signal, as an unhandled one would, so
+# the parent shell sees a death by signal (which also stops its loops), not an
+# ordinary exit status.
+def die_by_signal(error)
+  signo = error.signo || 2
+  name = Signal.signame(signo)
+  Signal.trap(name, "SYSTEM_DEFAULT")
+  Process.kill(name, Process.pid)
+  sleep 1 # the signal ends the process before this is over
+  exit 128 + signo
+rescue ArgumentError, SystemCallError
+  exit 128 + (signo || 2)
+end
+
+# A signal that arrives while the libraries load is outside `main`'s handling:
+# it ends the process by that signal, as it would later, instead of printing a
+# backtrace. (RubyGems may still raise an error of its own from inside an
+# interrupted `require`; that residual is accepted and not rescued here.)
+begin
+  require "open3"
+  require "json"
+  require "time"
+  require "fileutils"
+  require "securerandom"
+  require "digest"
+rescue SignalException => e
+  die_by_signal(e)
+end
+
+# Every file telex reads is UTF-8 whatever the locale; under LANG=C Ruby
+# would otherwise read it as US-ASCII and JSON.parse would reject non-ASCII.
+Encoding.default_external = Encoding::UTF_8
+Encoding.default_internal = nil
+
+$stdout.sync = true
+$stderr.sync = true
+
+CONFIG_DIR = (ENV["TELEX_HOME"].to_s.empty? ? nil : ENV["TELEX_HOME"]) || File.join(Dir.home, ".telex")
+CONFIG_FILE = File.join(CONFIG_DIR, "config.json")
+INBOX_FILE = File.join(CONFIG_DIR, "inbox.jsonl")
+OUTBOX_FILE = File.join(CONFIG_DIR, "outbox.jsonl")
+STATE_FILE = File.join(CONFIG_DIR, "state")
+TYPES = %w[message patch prompt chat].freeze
+
+def die(msg)
+  warn "telex: #{msg}"
+  exit 1
+end
+
+def load_config
+  die "not initialized — run: telex init --peer <ssh-target>" unless File.exist?(CONFIG_FILE)
+  cfg = parse_object(File.read(CONFIG_FILE))
+  die "config #{CONFIG_FILE} is not valid JSON — re-run telex init" unless cfg
+
+  problem = config_problem(cfg)
+  die "config #{CONFIG_FILE} is invalid (#{problem}) — re-run telex init" if problem
+  cfg
+end
+
+def blank_string?(v)
+  !v.is_a?(String) || v.strip.empty?
+end
+
+# What is wrong with the shape of a parsed config, or nil if it is fine.
+def config_problem(cfg)
+  if blank_string?(cfg["peer"]) then "peer must be a non-blank string"
+  elsif cfg.key?("ssh_opts") && !(cfg["ssh_opts"].is_a?(Array) && cfg["ssh_opts"].all?(String))
+    "ssh_opts must be an array of strings"
+  elsif cfg.key?("remote_cmd") && blank_string?(cfg["remote_cmd"]) then "remote_cmd must be a non-blank string"
+  elsif cfg.key?("name") && !cfg["name"].is_a?(String) then "name must be a string"
+  end
+end
+
+# Parses one JSONL line; returns the Hash, or nil if it is unreadable
+# (not JSON, invalid UTF-8, or JSON that is not an object).
+def parse_object(text)
+  obj = JSON.parse(text)
+  obj.is_a?(Hash) ? obj : nil
+rescue JSON::ParserError, EncodingError
+  nil
+end
+
+# The config dir holds messages: 0700 for the dir, 0600 for every file in it,
+# whatever the umask.
+def ensure_config_dir
+  FileUtils.mkdir_p(CONFIG_DIR, mode: 0o700)
+end
+
+# Creates PATH (0600) if it is missing and requires it to be a regular file. The
+# open cannot block (NONBLOCK: a FIFO has no reader, so it fails) and never
+# follows a symlink; anything else is a one-line error, not a hang or a backtrace.
+def create_regular_file(path)
+  File.open(path, File::WRONLY | File::CREAT | File::APPEND | File::NONBLOCK | File::NOFOLLOW, 0o600) do |f|
+    raise SystemCallError.new("not a regular file", Errno::EINVAL::Errno) unless f.stat.file?
+  end
+rescue SystemCallError => e
+  die "cannot use #{path}: #{e.message}"
+end
+
+def save_config(cfg)
+  begin
+    ensure_config_dir
+  rescue SystemCallError => e
+    die "cannot use #{CONFIG_DIR}: #{e.message}"
+  end
+  File.write(CONFIG_FILE, JSON.pretty_generate(cfg), perm: 0o600)
+rescue SystemCallError => e
+  die "cannot use #{CONFIG_FILE}: #{e.message}"
+end
+
+# Name of the temp file written next to DEST before it is renamed into place.
+# TELEX_TMP_SUFFIX is a test seam like TELEX_SSH: when set it replaces the pid in
+# the name so a test can predict it; nothing else sets it.
+def tmp_path_for(dest)
+  suffix = ENV["TELEX_TMP_SUFFIX"].to_s
+  suffix = Process.pid.to_s unless suffix.match?(/\A[A-Za-z0-9_-]+\z/) # never a path
+  "#{dest}.#{suffix}.tmp"
+end
+
+# Writes DATA to a fresh 0600 temp file next to DEST and returns its path; the
+# caller renames it into place. Any stale entry at the temp name is unlinked
+# first (unlink never follows a symlink), then the file is created with
+# O_EXCL|O_NOFOLLOW so a planted symlink can never redirect the write. On any
+# failure, or a signal (INT, TERM) while writing, the temp file is removed and
+# the error or signal is raised again.
+def write_temp(dest, data)
+  tmp = tmp_path_for(dest)
+  begin
+    begin
+      File.unlink(tmp)
+    rescue Errno::ENOENT
+      nil
+    end
+    File.open(tmp, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o600) do |f|
+      f.write(data)
+      f.flush
+      f.fsync
+    end
+  rescue SystemCallError, SignalException
+    remove_temp(tmp)
+    raise
+  end
+  tmp
+end
+
+def remove_temp(tmp)
+  File.unlink(tmp) if tmp
+rescue SystemCallError
+  nil
+end
+
+# write_temp then rename onto DEST.
+def write_atomic(dest, data)
+  tmp = write_temp(dest, data)
+  begin
+    File.rename(tmp, dest)
+  rescue SystemCallError, SignalException
+    remove_temp(tmp)
+    raise
+  end
+end
+
+# Text printed for humans may come from the peer: replace C0 controls (except
+# newline and tab), DEL and C1 controls with "?" so it cannot drive the
+# terminal. Never used on --json output or stored data.
+def printable(text)
+  text.to_s.scrub("?").gsub(/[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f]/, "?")
+end
+
+# printable, flattened to one line: for peer-chosen fields that sit inside a
+# single line of output (from, at, type, id), so they cannot forge lines.
+def one_line(text)
+  printable(text.to_s.scrub("?").tr("\n\r\t", " "))
+end
+
+def default_name
+  ENV["TELEX_NAME"] || (`whoami`.strip rescue nil) || "unknown"
+end
+
+# --- argument parsing --------------------------------------------------------
+# One parser for every command that takes options. Ruby 3.1's optparse cannot do
+# exact matching and still handle a bare "--" or "--opt=value", and its default
+# matching accepts abbreviations, so telex does its own: options match exactly,
+# "--opt value" and "--opt=value" both work, a bare "--" ends the options, and
+# -h / --help print the usage and exit 0 (before anything else is touched),
+# anywhere among the arguments unless help_anywhere is false: then they are
+# an invalid option, because the caller takes free text that may contain them.
+#
+# spec maps an option name to :flag, :value (takes the next argument whatever it
+# looks like) or :dir_value (takes the next argument only if it does not start
+# with "-"; the value is nil otherwise). Returns [[[name, value], ...], rest]:
+# the options in the order given, then the positional arguments.
+def parse_args(args, spec, help_anywhere = true)
+  help_requested?(args, spec) if help_anywhere
+  pairs = []
+  rest = []
+  i = 0
+  while i < args.length
+    a = args[i]
+    i += 1
+    if a == "--"
+      rest.concat(args[i..])
+      break
+    elsif a == "-h" || a == "--help"
+      die "invalid option: #{a} (put -- before text that starts with a dash)" unless help_anywhere
+
+      puts USAGE
+      exit 0
+    elsif a.start_with?("--")
+      name, eq, inline = a.partition("=")
+      kind = spec[name]
+      die "invalid option: #{a}" unless kind
+
+      if kind == :flag
+        die "needless argument: #{a}" unless eq.empty?
+        pairs << [name, true]
+      elsif !eq.empty?
+        pairs << [name, inline]
+      elsif kind == :dir_value
+        if i < args.length && !args[i].start_with?("-")
+          pairs << [name, args[i]]
+          i += 1
+        else
+          pairs << [name, nil]
+        end
+      else
+        die "missing argument: #{name}" if i >= args.length
+        pairs << [name, args[i]]
+        i += 1
+      end
+    elsif a.start_with?("-") && a != "-"
+      die "invalid option: #{a}"
+    else
+      rest << a
+    end
+  end
+  [pairs, rest]
+end
+
+# Prints the usage and exits 0 if -h / --help appears before a bare "--" and not
+# as the value of a value option (`--name --help` names someone "--help"). Run
+# before anything else is parsed, so help wins over every other option error.
+def help_requested?(args, spec)
+  i = 0
+  while i < args.length
+    a = args[i]
+    i += 1
+    break if a == "--"
+
+    if a == "-h" || a == "--help"
+      puts USAGE
+      exit 0
+    elsif a.start_with?("--") && !a.include?("=") && spec[a] == :value
+      i += 1 # the next argument is this option's value, whatever it looks like
+    end
+  end
+  false
+end
+
+# For commands that take nothing: -h / --help print the usage, anything else dies.
+# A bare "--" ends the help scan, as it does in parse_args.
+def no_arguments!(cmd, args)
+  if args.take_while { |a| a != "--" }.any? { |a| a == "-h" || a == "--help" }
+    puts USAGE
+    exit 0
+  end
+  shown = args.first == "--" && args.length > 1 ? args[1..] : args
+  die "#{cmd} takes no arguments (got: #{shown.join(" ")})" unless args.empty?
+end
+
+# --- init ---------------------------------------------------------------
+
+def cmd_init(args)
+  opts = { name: default_name, remote_cmd: "telex", ssh_opts: [] }
+  pairs, rest = parse_args(args, "--peer" => :value, "--name" => :value, "--remote-cmd" => :value, "--ssh-opt" => :value)
+  die "init takes no arguments (got: #{rest.join(" ")})" unless rest.empty?
+  pairs.each do |name, v|
+    case name
+    when "--peer" then opts[:peer] = v.strip
+    when "--name" then opts[:name] = v
+    when "--remote-cmd" then opts[:remote_cmd] = v
+    when "--ssh-opt" then opts[:ssh_opts] << v
+    end
+  end
+
+  die "--peer is required, e.g. telex init --peer user@host" unless opts[:peer]
+  die "--peer must not be empty" if opts[:peer].empty?
+  die "invalid --peer '#{opts[:peer]}' (must not start with '-')" if opts[:peer].start_with?("-")
+
+  cfg = { "peer" => opts[:peer], "name" => opts[:name], "remote_cmd" => opts[:remote_cmd], "ssh_opts" => opts[:ssh_opts] }
+  if (problem = config_problem(cfg))
+    die "invalid option: #{problem.sub(/\A\w+/) { |k| "--#{k.tr("_", "-")}" }}"
+  end
+  save_config(cfg)
+  [INBOX_FILE, OUTBOX_FILE, STATE_FILE].each { |f| create_regular_file(f) }
+  File.chmod(0o700, CONFIG_DIR)
+  [CONFIG_FILE, INBOX_FILE, OUTBOX_FILE, STATE_FILE, OUTBOX_LOCK, STATE_LOCK, FLUSH_LOCK].each { |f| File.chmod(0o600, f) if File.exist?(f) }
+
+  puts "telex initialized: name=#{opts[:name]} peer=#{opts[:peer]}"
+end
+
+# --- inbox access --------------------------------------------------------------
+# `compact` replaces the inbox file with a rename, so a process that opened the
+# old file and then waited for its flock would be holding an orphaned inode:
+# appending to it would lose the message. Everything that locks the inbox goes
+# through here: once the lock is held, the open handle must still be the file at
+# INBOX_FILE (same device and inode), otherwise it is closed and reopened.
+
+INBOX_OPEN_ATTEMPTS = 5
+
+def with_locked_inbox(flags, lock_type)
+  INBOX_OPEN_ATTEMPTS.times do
+    f = File.open(INBOX_FILE, flags, 0o600)
+    begin
+      f.flock(lock_type)
+      current = begin
+        File.stat(INBOX_FILE)
+      rescue Errno::ENOENT
+        nil
+      end
+      mine = f.stat
+      return yield(f) if current && mine.ino == current.ino && mine.dev == current.dev
+    ensure
+      f.close unless f.closed?
+    end
+  end
+  die "inbox #{INBOX_FILE} keeps being replaced — try again"
+end
+
+# --- ingest -----------------------------------------------------------------
+# Receiving end of delivery: reads one JSON envelope on stdin, de-dupes by id
+# and appends to the inbox under one exclusive lock. Needs no config.
+
+MAX_ENVELOPE_BYTES = 8 * 1024 * 1024
+
+def normalise_envelope(payload)
+  body = payload["body"]
+  id = payload["id"]
+  id = SecureRandom.uuid unless id.is_a?(String) && !id.strip.empty?
+  {
+    "id" => id,
+    "from" => payload["from"] || "unknown",
+    "at" => payload["at"] || Time.now.utc.iso8601,
+    "received_at" => Time.now.utc.iso8601,
+    "type" => TYPES.include?(payload["type"]) ? payload["type"] : "message",
+    "body" => body,
+  }
+end
+
+def cmd_ingest(args)
+  no_arguments!("ingest", args)
+  raw = $stdin.binmode.read(MAX_ENVELOPE_BYTES + 1) || +""
+  die "envelope exceeds #{MAX_ENVELOPE_BYTES} bytes" if raw.bytesize > MAX_ENVELOPE_BYTES
+  raw.force_encoding(Encoding::UTF_8)
+  die "envelope is not valid UTF-8" unless raw.valid_encoding?
+
+  payload =
+    begin
+      JSON.parse(raw)
+    rescue JSON::ParserError => e
+      die "malformed JSON envelope: #{e.message[0, 80]}"
+    end
+  die "envelope must be a JSON object" unless payload.is_a?(Hash)
+  die "envelope has an empty body" unless payload["body"].is_a?(String) && !payload["body"].strip.empty?
+
+  envelope = normalise_envelope(payload)
+  id = envelope["id"]
+  duplicate = false
+
+  ensure_config_dir
+  with_locked_inbox(File::RDWR | File::CREAT | File::APPEND, File::LOCK_EX) do |f|
+    f.rewind
+    f.each_line do |line|
+      if (JSON.parse(line)["id"] rescue nil) == id
+        duplicate = true
+        break
+      end
+    end
+    f.seek(0, IO::SEEK_END)
+    unless duplicate
+      # a previous ingest that died mid-write leaves a torn last line: end it
+      # first so this message is not appended onto it
+      if f.size.positive?
+        f.seek(-1, IO::SEEK_END)
+        torn = f.read(1) != "\n"
+        f.seek(0, IO::SEEK_END)
+        f.write("\n") if torn
+      end
+      f.write("#{envelope.to_json}\n")
+      f.flush
+    end
+  end
+
+  ack = { "ok" => true, "id" => id }
+  ack["duplicate"] = true if duplicate
+  puts ack.to_json
+end
+
+# --- delivery (shared by send / flush / watch) -------------------------------
+
+SSH_DEADLINE = 30 # seconds before a hung ssh is killed and the message queued
+
+def ssh_argv(cfg)
+  [ENV["TELEX_SSH"] || "ssh",
+   "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5",
+   *cfg["ssh_opts"], "--", cfg["peer"], cfg["remote_cmd"] || "telex", "ingest"]
+end
+
+# Runs argv with `input` on stdin. Returns [exit_status_or_nil, stderr_string];
+# nil status means spawn failure, deadline kill, or death by signal. The moment
+# ssh has exited, before the readers are joined (which can take seconds when ssh
+# left a descendant holding its pipes), the block, if given, is called with the
+# exit status: that is when the peer is known to have the message. Whatever
+# way this method is left (return, error, INT/TERM raised in the main thread)
+# the ssh child is terminated if it is still alive and the pipes are closed, so
+# no ssh is left behind.
+def run_ssh(argv, input)
+  stdin, out, err, waiter = Open3.popen3(*argv)
+  pipes = [stdin, out, err]
+  threads = []
+  begin
+    threads << Thread.new do
+      begin
+        stdin.write(input)
+      rescue Errno::EPIPE, IOError
+        nil
+      ensure
+        stdin.close unless stdin.closed?
+      end
+    end
+    readers = [out, err].map do |io|
+      Thread.new do
+        io.read
+      rescue IOError
+        ""
+      end
+    end
+    threads.concat(readers)
+    threads.each { |t| t.report_on_exception = false }
+
+    return [nil, ""] unless waiter.join(SSH_DEADLINE) # killed by the ensure below
+
+    code = waiter.value.exitstatus
+    yield code if block_given?
+    threads.each { |t| t.join(5) }
+    # A process ssh left behind may hold the pipes open; never wait on EOF unbounded.
+    stderr = readers[1].join(0) ? readers[1].value.to_s : ""
+    [code, stderr]
+  ensure
+    stop_ssh(waiter)
+    pipes.each { |io| io.close unless io.closed? }
+    threads.each { |t| t.kill if t.alive? }
+  end
+rescue SystemCallError
+  [nil, ""]
+end
+
+# Terminates the process behind WAITER if it is still running: TERM, then KILL
+# if it has not gone within 2 seconds.
+def stop_ssh(waiter)
+  return unless waiter.alive?
+
+  begin
+    Process.kill("TERM", waiter.pid)
+    Process.kill("KILL", waiter.pid) unless waiter.join(2)
+  rescue Errno::ESRCH
+    nil
+  end
+  waiter.join
+end
+
+# Raised by `deliver` when the peer cannot find the remote command (exit 127).
+# `main` turns it into a one-line error; `send` first settles its own message
+# (`settle_own`: queued, or left alone if already delivered) and says so in it.
+class RemoteCommandMissing < StandardError; end
+
+# Ids of the envelopes this process has tried to deliver, and of those that
+# ssh accepted (exit 0). What this process did is what decides, in
+# `send_in_order`, whether its own message may be queued (never once delivered)
+# and how a failure is worded.
+ATTEMPTED_IDS = {}
+DELIVERED_IDS = {}
+
+# Pipes the envelope to `ssh <peer> <remote_cmd> ingest`.
+# Returns :delivered, :unreachable (queue it) or :remote_error (queue it;
+# the first line of the remote stderr has been warned). Exit 127 raises
+# RemoteCommandMissing.
+def deliver(envelope, cfg)
+  id = envelope["id"]
+  ATTEMPTED_IDS[id] = true
+  # recorded as soon as ssh has exited 0, not when run_ssh returns: a signal in
+  # between must not make `settle_own` queue a message the peer already has
+  status, stderr = run_ssh(ssh_argv(cfg), envelope.to_json) { |code| DELIVERED_IDS[id] = true if code == 0 }
+  case status
+  when 0
+    :delivered
+  when nil, 255 then :unreachable
+  when 127
+    raise RemoteCommandMissing,
+          "remote command not found on #{cfg["peer"]} — set remote_cmd to the full path of telex on the peer: " \
+          "re-run telex init with the same --peer, --name and --ssh-opt options as before plus " \
+          "--remote-cmd /path/to/telex, or edit remote_cmd in #{CONFIG_FILE}"
+  else
+    first = one_line(stderr.to_s.scrub("?").lines.first.to_s.strip)
+    warn "telex: #{cfg["peer"]} ingest failed (exit #{status})#{first.empty? ? "" : ": #{first}"}"
+    :remote_error
+  end
+end
+
+OUTBOX_LOCK = File.join(CONFIG_DIR, "outbox.lock")
+
+# Opens (creating, 0600) a lock file and takes the lock. Any failure is a
+# one-line `telex:` error naming the file, not a backtrace. Returns
+# [file, whether the lock was obtained]; the caller closes the file.
+def open_lock(path, flags)
+  ensure_config_dir
+  lock = File.open(path, File::RDWR | File::CREAT, 0o600)
+  [lock, lock.flock(flags) ? true : false]
+rescue SystemCallError => e
+  lock&.close
+  die "cannot use #{path}: #{e.message}"
+end
+
+# Runs the block holding an exclusive lock on outbox.lock. Never call this
+# around an ssh attempt: the lock only guards short reads and writes.
+def with_outbox_lock
+  lock, = open_lock(OUTBOX_LOCK, File::LOCK_EX)
+  yield
+ensure
+  lock&.close
+end
+
+FLUSH_LOCK = File.join(CONFIG_DIR, "flush.lock")
+FLUSH_BUSY = "another telex process is flushing the outbox"
+
+# Runs the block holding flush.lock (non-blocking) and yields whether it was
+# obtained: only one process at a time works through the outbox, so a message
+# is never in flight twice and nothing overtakes a queued message. The lock is
+# held for the whole block, ssh calls included; it is a different lock from
+# outbox.lock, which still must never be held around ssh.
+def with_flush_lock
+  lock, got = open_lock(FLUSH_LOCK, File::LOCK_EX | File::LOCK_NB)
+  yield(got)
+ensure
+  lock&.close
+end
+
+# Runs the block with INT and TERM (and the other signals Ruby raises) held
+# back: one that arrives meanwhile is raised as usual once the block is over.
+# `Thread.handle_interrupt` holds back TERM and the rest but not INT (Ruby 3.1
+# raises Interrupt at once from its default handler), so INT is caught by a
+# handler that only notes it and then sent again to this process, which raises
+# it from the default handler. An INT that was ignored at start stays ignored.
+def with_signals_deferred
+  pending = false
+  previous = Signal.trap("INT") { pending = true }
+  Signal.trap("INT", previous) if previous == "IGNORE"
+  begin
+    Thread.handle_interrupt(SignalException => :never) { yield }
+  ensure
+    Signal.trap("INT", previous) unless previous == "IGNORE"
+    Process.kill("INT", Process.pid) if pending
+  end
+end
+
+STATE_LOCK = File.join(CONFIG_DIR, "state.lock")
+
+# Runs the block holding an exclusive lock on state.lock: the recv cursor (and
+# anything that rewrites the inbox under it) is read, used and written inside
+# one hold. Lock order is always state.lock first, then the inbox lock, never
+# the other way round.
+def with_state_lock
+  lock, = open_lock(STATE_LOCK, File::LOCK_EX)
+  yield
+ensure
+  lock&.close
+end
+
+def queue_outbox(envelope)
+  with_outbox_lock do
+    File.open(OUTBOX_FILE, "a", 0o600) { |f| f.puts(envelope.to_json) }
+  end
+end
+
+# The envelope in one outbox line, or nil if the line is unreadable. An entry
+# whose id is not a non-blank String is unreadable too: delivery and removal go
+# by id, so such an entry could never be told apart from, or taken off the
+# outbox after, a delivery.
+def outbox_entry(line)
+  e = parse_object(line)
+  e if e && !blank_string?(e["id"])
+end
+
+# Number of readable entries waiting in the outbox. Unreadable lines are not
+# messages: they are never delivered and never block anything.
+def outbox_pending
+  with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }.count { |l| outbox_entry(l) }
+end
+
+# One pass over the outbox: delivers queued messages in order, stopping at the
+# first failure (so a down peer doesn't reorder delivery). Returns
+# [delivered, blocked]: how many were sent, and whether a readable entry was
+# left undelivered. The outbox is only rewritten under the lock, from its
+# current contents, so a message queued by another process during delivery is
+# kept.
+def flush_outbox(cfg, quiet: false)
+  lines = with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }
+  return [0, false] if lines.empty?
+
+  delivered_ids = []
+  blocked = false
+  begin
+    lines.each_with_index do |line, i|
+      envelope = outbox_entry(line)
+      if envelope.nil?
+        warn "telex: skipping unreadable outbox line #{i + 1}"
+        next
+      end
+      if !blocked && deliver(envelope, cfg) == :delivered
+        delivered_ids << envelope["id"]
+        puts "flushed queued (#{envelope["type"]}) [#{envelope["id"]}]" unless quiet
+      else
+        blocked = true
+      end
+    end
+  ensure
+    # also when the pass is cut short (exit 127, a signal): what was delivered
+    # must not stay queued. `deliver` records an id the moment ssh exits 0, so
+    # a signal that lands before it returns still finds that id in DELIVERED_IDS.
+    # The rewrite runs with signals deferred (INT/TERM are raised once it is
+    # done): a signal inside it would leave delivered messages queued while
+    # telex says they were delivered
+    with_signals_deferred { drop_from_outbox(delivered_ids | DELIVERED_IDS.keys) }
+  end
+  [delivered_ids.size, blocked]
+end
+
+# Removes the entries with these ids from the outbox, from its current contents
+# under the lock, so a message queued by another process meanwhile is kept. The
+# file is only rewritten when at least one of them is in it.
+def drop_from_outbox(ids)
+  return if ids.empty?
+
+  with_outbox_lock do
+    current = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : []
+    keep = current.reject do |l|
+      e = outbox_entry(l)
+      !e.nil? && ids.include?(e["id"])
+    end
+    next if keep.length == current.length
+
+    begin
+      write_atomic(OUTBOX_FILE, keep.join)
+    rescue SystemCallError => e
+      die "cannot use #{OUTBOX_FILE}: #{e.message}"
+    end
+  end
+end
+
+# Called with flush.lock held. Repeats the pass while the last one delivered
+# something and readable entries remain (a message queued by another process
+# while this one was working); stops when none is left or a delivery failed.
+# Every entry that is delivered has an id (outbox_entry) and is removed, so each
+# continuing pass shrinks the outbox: the loop is finite. Returns
+# [delivered, blocked].
+def drain_outbox(cfg, quiet: false)
+  total = 0
+  loop do
+    n, blocked = flush_outbox(cfg, quiet: quiet)
+    total += n
+    return [total, blocked] if blocked || n.zero? || outbox_pending.zero?
+  end
+end
+
+# Called with flush.lock NOT held. A process that found the lock busy has queued
+# its message and left, relying on whoever holds the lock to look again, so every
+# process that held the lock looks again here: while readable entries remain and
+# the last drain was not blocked, try the lock without blocking and drain. If
+# the lock is busy it stops: that holder is now responsible by the same rule.
+# Returns [delivered, blocked].
+def drain_after_unlock(cfg, quiet: false)
+  total = 0
+  blocked = false
+  while !blocked && outbox_pending.positive?
+    got = with_flush_lock do |locked|
+      next false unless locked
+
+      n, blocked = drain_outbox(cfg, quiet: quiet)
+      total += n
+      true
+    end
+    break unless got
+  end
+  [total, blocked]
+end
+
+# Readable entries before the one with this id, or nil if it is not in the outbox.
+def outbox_ahead_of(id)
+  ahead = 0
+  with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }.each do |l|
+    e = outbox_entry(l) or next
+    return ahead if e["id"] == id
+
+    ahead += 1
+  end
+  nil
+end
+
+# Gets one envelope to the configured peer in order with everything already
+# queued. Under flush.lock: if readable entries are waiting, the envelope is
+# queued first and the outbox drained (so it goes out after them); otherwise it
+# is delivered directly and queued if that fails. If the lock is busy it is
+# queued and the holder (or the post-unlock loop here) delivers it. The outcome
+# is read from the outbox at the end: :delivered if the id is gone, otherwise
+# :failed (its own delivery failed), [:failed, N] (its own delivery failed and N
+# entries ahead of it are undelivered too), [:behind, N] (a delivery ahead of it
+# failed before it was tried) or :busy (another process is flushing and will
+# deliver it).
+#
+# If exit 127 or a signal ends the work, the message is settled first (see
+# `settle_own`) and the error or the interrupted line says how.
+def send_in_order(envelope, cfg)
+  id = envelope["id"]
+  blocked = false
+  queued = false
+  begin
+    with_flush_lock do |locked|
+      if !locked
+        queue_outbox(envelope)
+        queued = true
+      elsif outbox_pending.positive?
+        queue_outbox(envelope)
+        queued = true
+        _, blocked = drain_outbox(cfg, quiet: true)
+      else
+        blocked = deliver(envelope, cfg) != :delivered
+        if blocked
+          queue_outbox(envelope)
+          queued = true
+          # Entries queued by other processes while this attempt was in flight sit
+          # ahead of the message now, and nobody has tried them (they found the lock
+          # busy and left): drain, so that only a head that actually failed here
+          # leaves the process blocked.
+          _, blocked = drain_outbox(cfg, quiet: true) if outbox_ahead_of(id).to_i.positive?
+        end
+      end
+    end
+    _, blocked = drain_after_unlock(cfg, quiet: true) unless blocked
+  rescue RemoteCommandMissing => e
+    raise RemoteCommandMissing, "#{e.message} — #{settle_own(envelope, queued)}"
+  rescue SignalException
+    warn "telex: interrupted — #{settle_own(envelope, queued)}"
+    raise
+  end
+  ahead = outbox_ahead_of(id)
+  return :delivered if ahead.nil?
+  return :busy unless blocked
+  return :failed unless ahead.positive?
+
+  ATTEMPTED_IDS.key?(id) ? [:failed, ahead] : [:behind, ahead]
+end
+
+# Called when the work of `send_in_order` is cut short, with flush.lock already
+# released. Makes sure the message is neither lost nor queued twice, and returns
+# the words for it. QUEUED is whether this process queued it. Delivered (by this
+# process, or, if it queued it and it is gone from the outbox, by another one):
+# it is not queued again. Otherwise it is in the outbox exactly once afterwards.
+def settle_own(envelope, queued)
+  id = envelope["id"]
+  present = !outbox_ahead_of(id).nil?
+  return "your message was delivered [#{id}]" if DELIVERED_IDS.key?(id) || (queued && !present)
+
+  queue_outbox(envelope) unless present
+  "message queued [#{id}]"
+end
+
+# The same for a message that is never queued (--to another target).
+def settle_unqueued(envelope)
+  id = envelope["id"]
+  DELIVERED_IDS.key?(id) ? "your message was delivered [#{id}]" : "message not sent"
+end
+
+# --- send -----------------------------------------------------------------
+
+def cmd_send(args)
+  to_given = nil
+  type = "message"
+  patch_file = nil
+  use_diff = false
+  # -h / --help is help only as the first argument: later on it may be part of
+  # the message text (`telex send review the -h flag`), which needs a `--`.
+  if args.first == "-h" || args.first == "--help"
+    puts USAGE
+    exit 0
+  end
+  pairs, args = parse_args(args, { "--to" => :value, "--type" => :value, "--patch" => :value, "--diff" => :flag },
+                           false)
+  pairs.each do |name, v|
+    case name
+    when "--to" then to_given = v.strip
+    when "--type"
+      die "invalid argument: --type #{v}" unless TYPES.include?(v)
+      type = v
+    when "--patch"
+      patch_file = v
+      type = "patch"
+    when "--diff"
+      use_diff = true
+      type = "patch"
+    end
+  end
+  cfg = load_config
+  peer = cfg["peer"]
+  die "--to must not be empty" if to_given&.empty?
+
+  # The outbox has no destination: it only ever holds messages for the
+  # configured peer, so a different --to target neither flushes nor queues.
+  override = !to_given.nil? && to_given != cfg["peer"]
+  peer = to_given || peer
+
+  body =
+    if patch_file
+      die "no such file: #{patch_file}" unless File.exist?(patch_file)
+      File.binread(patch_file)
+    elsif use_diff
+      diff = `git diff`
+      die "git diff produced no output (nothing unstaged in this directory?)" if diff.strip.empty?
+      diff
+    elsif args == ["-"] || (args.empty? && !$stdin.tty?)
+      $stdin.binmode.read
+    else
+      args.join(" ")
+    end
+  body = body.to_s.dup.force_encoding(Encoding::UTF_8)
+  die "message is not valid UTF-8 — telex carries text only" unless body.valid_encoding?
+  die "empty message — pass text, pipe stdin (telex send -), or use --patch/--diff" if body.nil? || body.strip.empty?
+
+  envelope = {
+    "id" => SecureRandom.uuid,
+    "from" => cfg["name"],
+    "at" => Time.now.utc.iso8601,
+    "type" => type,
+    "body" => body,
+  }
+
+  # `deliver` writes envelope.to_json to ssh's stdin, which is what the peer's
+  # ingest measures against MAX_ENVELOPE_BYTES.
+  size = envelope.to_json.bytesize
+  die "message too large: envelope is #{size} bytes, limit is #{MAX_ENVELOPE_BYTES} bytes" if size > MAX_ENVELOPE_BYTES
+
+  # `send_in_order` keeps delivery in order: see there.
+  peer_cfg = cfg.merge("peer" => peer)
+  result =
+    if override
+      begin
+        deliver(envelope, peer_cfg)
+      rescue RemoteCommandMissing => e
+        raise RemoteCommandMissing, "#{e.message} — #{settle_unqueued(envelope)}"
+      rescue SignalException
+        warn "telex: interrupted — #{settle_unqueued(envelope)}"
+        raise
+      end
+    else
+      send_in_order(envelope, peer_cfg)
+    end
+
+  if result == :delivered
+    puts "sent (#{type}) to #{peer} [#{envelope["id"]}] (#{body.bytesize} bytes)"
+  elsif override
+    die "delivery to #{peer} failed — not queued (--to overrides the configured peer, " \
+        "and the outbox only holds messages for #{cfg["peer"]})"
+  else
+    why =
+      case result
+      when :busy then "deferred (#{FLUSH_BUSY})"
+      when Array
+        if result[0] == :failed
+          "failed right now; queued behind #{result[1]} undelivered message(s)"
+        else
+          "deferred (queued behind #{result[1]} undelivered message(s))"
+        end
+      else "failed right now"
+      end
+    warn "telex: delivery to #{peer} #{why} — queued [#{envelope["id"]}]. " \
+         "It'll go out via `telex flush` or the next `telex watch` poll — nothing is lost."
+  end
+end
+
+# --- flush / outbox ---------------------------------------------------------
+
+def cmd_flush(args)
+  no_arguments!("flush", args)
+  cfg = load_config
+  delivered = 0
+  blocked = false
+  with_flush_lock do |locked|
+    return puts("telex flush: #{FLUSH_BUSY}") unless locked
+
+    delivered, blocked = drain_outbox(cfg)
+  end
+  delivered += drain_after_unlock(cfg).first unless blocked
+  pending = outbox_pending
+  unreadable = with_outbox_lock { File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : [] }.count { |l| outbox_entry(l).nil? }
+  if delivered.zero? || pending.positive? || unreadable.positive?
+    puts "telex flush: delivered #{delivered}, #{pending} still pending" \
+         "#{unreadable.positive? ? ", #{unreadable} unreadable line(s) kept" : ""}"
+  end
+end
+
+def cmd_outbox(args)
+  no_arguments!("outbox", args)
+  lines = File.exist?(OUTBOX_FILE) ? File.readlines(OUTBOX_FILE) : []
+  return puts("(outbox empty)") if lines.empty?
+
+  lines.each_with_index do |line, i|
+    e = outbox_entry(line)
+    if e.nil?
+      puts "(unreadable line #{i + 1})"
+      next
+    end
+    preview = one_line(e["body"].to_s.scrub("?")[0, 60])
+    puts "[#{one_line(e["id"])}] (#{one_line(e["type"])}) queued at #{one_line(e["at"])}: #{preview}"
+  end
+end
+
+# --- recv / watch -----------------------------------------------------------
+
+# The recv cursor: how many complete inbox lines have been shown. It is written
+# atomically (temp file, 0600, then rename) so a reader never sees half a number
+# and a crash never leaves it empty.
+#
+# Only a regular file is ever opened (a FIFO would block the read for ever while
+# state.lock is held): lstat first, then NONBLOCK|NOFOLLOW in case the entry is
+# swapped in between, and the opened handle is checked again.
+def cursor_read
+  not_regular_state! unless File.lstat(STATE_FILE).file?
+
+  File.open(STATE_FILE, File::RDONLY | File::NONBLOCK | File::NOFOLLOW) do |f|
+    not_regular_state! unless f.stat.file?
+    f.read.to_s.strip.to_i
+  end
+rescue Errno::ENOENT
+  0
+end
+
+def not_regular_state!
+  raise SystemCallError.new("not a regular file", Errno::EINVAL::Errno)
+end
+
+# What a cursor means for an inbox of COUNT complete lines. A cursor beyond the
+# inbox (shortened behind recv's back, or a stale hand-edited state file) cannot
+# be trusted, and taking it literally would hide the first messages that arrive
+# before the inbox regrows past it. So it counts as 0: what is there is shown
+# again (delivery is at-least-once) and the cursor is then written normally.
+def effective_cursor(cursor, count)
+  cursor.between?(0, count) ? cursor : 0
+end
+
+def cursor_get
+  cursor_read
+rescue SystemCallError => e
+  die "cannot use #{STATE_FILE}: #{e.message}"
+end
+
+def cursor_set(n)
+  ensure_config_dir
+  write_atomic(STATE_FILE, n.to_s)
+rescue SystemCallError => e
+  die "cannot use #{STATE_FILE}: #{e.message}"
+end
+
+# File name stem for a saved patch: the id with anything outside [A-Za-z0-9_-]
+# replaced by _; ids over 64 chars are cut to 64 plus a hash of the whole id; a
+# blank id is named from a hash of the body so re-runs stay idempotent.
+def patch_basename(envelope)
+  id = envelope["id"].to_s
+  safe = id.gsub(/[^A-Za-z0-9_-]/, "_")
+  return Digest::SHA256.hexdigest(envelope["body"].to_s)[0, 16] if safe.empty?
+  return safe if safe.length <= 64
+
+  "#{safe[0, 64]}-#{Digest::SHA256.hexdigest(id)[0, 12]}"
+end
+
+# Only ever opens a regular file: lstat first (a FIFO would block the open),
+# NONBLOCK in case the entry is swapped in between, and the opened handle is
+# checked again.
+def same_regular_file?(path, body)
+  return false unless File.lstat(path).file?
+
+  File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |f|
+    f.binmode
+    f.stat.file? && f.read == body.b
+  end
+rescue SystemCallError
+  false
+end
+
+# Writes body to the first free <stem>.patch, <stem>-2.patch, ... in dir, or
+# reuses the first that is a regular file holding exactly this body. The body is
+# written whole to a temp file next to it first (see `create_patch`), so a
+# failure or signal never leaves a truncated patch under the final name. Never
+# reads through a symlink.
+def save_patch(dir, stem, body)
+  n = 1
+  loop do
+    path = File.join(dir, n == 1 ? "#{stem}.patch" : "#{stem}-#{n}.patch")
+    begin
+      create_patch(path, body)
+      return path
+    rescue Errno::EEXIST
+      return path if same_regular_file?(path, body)
+    end
+    n += 1
+  end
+end
+
+# Creates PATH holding BODY, or raises Errno::EEXIST if anything is at PATH. The
+# body goes to a fresh 0600 temp file (`write_temp`) in the same directory, given
+# the mode a plain create would have (0666 under the umask), and is then
+# hard-linked to PATH: link(2) fails with EEXIST rather than replacing or
+# following whatever is there, a symlink included, so creation stays exclusive.
+# The temp file is removed afterwards, and on an error or signal.
+def create_patch(path, body)
+  tmp = write_temp(path, body)
+  begin
+    File.chmod(0o666 & ~File.umask, tmp)
+    File.link(tmp, path)
+  ensure
+    remove_temp(tmp)
+  end
+end
+
+# Complete (newline-terminated) lines of the inbox, read under a shared lock
+# so a concurrent ingest's write is never seen half-done. A final line with
+# no newline is an ingest still writing: it is left for the next call. Returns
+# [lines, [dev, ino]]: the identity of the file that was read, so a caller can
+# tell when `compact` has replaced it.
+def read_inbox_snapshot
+  return [[], nil] unless File.exist?(INBOX_FILE)
+
+  with_locked_inbox(File::RDONLY, File::LOCK_SH) do |f|
+    st = f.stat
+    [f.readlines.select { |l| l.end_with?("\n") }, [st.dev, st.ino]]
+  end
+rescue Errno::ENOENT
+  [[], nil]
+end
+
+def read_inbox_lines
+  read_inbox_snapshot.first
+end
+
+def read_inbox_lines_or_die
+  read_inbox_lines
+rescue SystemCallError => e
+  die "cannot read inbox #{INBOX_FILE}: #{e.message}"
+end
+
+def cmd_recv(args)
+  show_all = false
+  as_json = false
+  save_dir = nil
+  save_count = 0
+  pairs, rest = parse_args(args, "--all" => :flag, "--json" => :flag, "--save-patches" => :dir_value)
+  pairs.each do |name, v|
+    case name
+    when "--all" then show_all = true
+    when "--json" then as_json = true
+    when "--save-patches"
+      save_count += 1
+      save_dir = v
+    end
+  end
+  die "--save-patches given more than once" if save_count > 1
+  die "recv takes no arguments (got: #{rest.join(" ")})" unless rest.empty?
+
+  save_given = save_count.positive?
+  load_config # just to give a clean error if uninitialized
+
+  if save_given
+    die "--save-patches needs a directory argument" if save_dir.nil? || save_dir.strip.empty? || save_dir.start_with?("-")
+    begin
+      FileUtils.mkdir_p(save_dir)
+    rescue SystemCallError => e
+      die "cannot create #{save_dir}: #{e.message}"
+    end
+  end
+
+  # recv --all never moves the cursor, so it takes no state.lock: piping it into
+  # a pager that stops reading must not stall other recvs, compact or the hook.
+  # A plain recv holds state.lock until its output is written and the cursor
+  # saved: a message is only marked read after it was printed.
+  if show_all
+    recv_print(true, as_json, save_dir)
+  else
+    with_state_lock { recv_print(false, as_json, save_dir) }
+  end
+end
+
+def recv_print(show_all, as_json, save_dir)
+  lines = read_inbox_lines_or_die
+  start = 0
+  unless show_all
+    cursor = cursor_get
+    # A cursor beyond the complete lines is not trusted (see effective_cursor):
+    # recv starts from 0, and the cursor is written after what it shows.
+    start = effective_cursor(cursor, lines.length)
+    # repaired before any empty return, or what arrives later would be hidden
+    cursor_set(start) if start != cursor
+  end
+  new_lines = lines[start..] || []
+
+  if new_lines.empty?
+    puts "(no new messages)" unless as_json
+    return false
+  end
+
+  shown = 0
+  new_lines.each_with_index do |line, i|
+    envelope = parse_object(line)
+    if envelope.nil?
+      warn "telex: skipping unreadable inbox line #{start + i + 1}"
+      next
+    end
+    shown += 1
+    type = envelope["type"] || "message"
+
+    if save_dir && type == "patch"
+      begin
+        path = save_patch(save_dir, patch_basename(envelope), envelope["body"].to_s)
+        puts one_line("saved patch from @#{envelope["from"]} -> #{path} (git apply #{path})") unless as_json
+      rescue SystemCallError => e
+        warn "telex: could not save patch [#{one_line(envelope["id"])}]: #{one_line(e.message)}"
+      end
+    end
+
+    if as_json
+      puts envelope.to_json
+    else
+      tag = type == "message" ? "" : " [#{one_line(type)}]"
+      puts "── from @#{one_line(envelope["from"])}#{tag} at #{one_line(envelope["at"])} ──"
+      envelope["body"].to_s.scrub("?").each_line { |l| puts "  #{printable(l.chomp)}" }
+      puts
+    end
+  end
+
+  cursor_set(lines.length) unless show_all
+  puts "(no new messages)" if shown.zero? && !as_json
+  shown.positive?
+end
+
+# --- compact ------------------------------------------------------------------
+# Manual only: nothing compacts the inbox automatically. Removes already-read
+# lines (those before the recv cursor) except the newest N, keeps every unread
+# line, and sets the cursor to the number of kept read lines. ids that have
+# aged out of the kept window are no longer de-duped by ingest.
+
+DEFAULT_KEEP = 1000
+
+def cmd_compact(args)
+  keep = DEFAULT_KEEP
+  pairs, rest = parse_args(args, "--keep" => :value)
+  pairs.each do |_, v|
+    die "--keep must be a non-negative integer (got: #{v})" unless v.match?(/\A\d+\z/)
+    keep = v.to_i
+  end
+  die "compact takes no arguments (got: #{rest.join(" ")})" unless rest.empty?
+  load_config
+
+  removed = kept = 0
+  begin
+    with_state_lock do
+      with_locked_inbox(File::RDWR | File::CREAT, File::LOCK_EX) do |f|
+        lines = f.binmode.read.to_s.lines
+        torn = lines.pop if lines.last && !lines.last.end_with?("\n")
+        read_count = effective_cursor(cursor_get, lines.size)
+        kept = [keep, read_count].min
+        removed = read_count - kept
+        tmp = nil
+        begin
+          if removed.positive?
+            tmp = write_temp(INBOX_FILE, lines[removed..].join + torn.to_s)
+          end
+          # The cursor is written first, then the inbox is replaced: a failure or
+          # kill in between leaves a cursor that is too small, which only shows
+          # already-read messages again. The other order could leave a cursor
+          # past the end of the new inbox, hiding unread messages.
+          cursor_set(kept)
+          File.rename(tmp, INBOX_FILE) if tmp
+        ensure
+          remove_temp(tmp)
+        end
+      end
+    end
+  rescue SystemCallError => e
+    die "compact failed: #{e.message}"
+  end
+  puts "telex compact: removed #{removed}, kept #{kept}"
+end
+
+def cmd_watch(args)
+  no_arguments!("watch", args)
+  cfg = load_config
+  # a busy flush lock means another process is already flushing: skip it
+  delivered = 0
+  blocked = true
+  with_flush_lock do |locked|
+    delivered, blocked = drain_outbox(cfg, quiet: true) if locked
+  end
+  delivered += drain_after_unlock(cfg, quiet: true).first unless blocked
+  found = cmd_recv([])
+  bits = []
+  bits << "flushed #{delivered} queued" if delivered.positive?
+  bits << (found ? "new messages above" : "nothing new")
+  puts "telex watch: #{bits.join(", ")}"
+end
+
+# --- chat --------------------------------------------------------------
+# A plain human-to-human REPL over ssh — for when you two just
+# want to talk directly instead of going through an agent. Deliberately
+# doesn't touch the shared `recv` cursor (it tails the inbox on its own),
+# so chatting never marks messages "already seen" for an agent's `watch`.
+
+def cmd_chat(args)
+  no_arguments!("chat", args) # before the session: its ensure prints "bye"
+  chat_session
+end
+
+# Follows the inbox for `chat` without touching the recv cursor. It remembers
+# the file's identity, how many complete lines it has passed, and the id of the
+# last readable line it passed (shown, or deliberately skipped at start-up).
+# `compact` replaces the file, so when the identity changed or the file got
+# shorter it finds that id in the new file and resumes just after it; if the id
+# is gone (compacted away) it resumes from the recv cursor, since read lines
+# are before it: that may show a message again, but never loses one.
+class InboxTail
+  def initialize
+    lines, @key = read_inbox_snapshot
+    @count = lines.size
+    @id = last_id(lines)
+  end
+
+  # Lines not yet passed. Raises SystemCallError if the inbox cannot be read
+  # right now; nothing is consumed in that case.
+  def poll
+    lines, key = read_inbox_snapshot
+    changed = key != @key || lines.size < @count
+    start = changed ? resume_index(lines) : @count
+    fresh = lines[start..] || []
+    @id = last_id(fresh) || (changed ? last_id(lines[0, start]) : @id)
+    @key = key
+    @count = lines.size
+    fresh
+  end
+
+  private
+
+  def resume_index(lines)
+    return 0 unless @id
+
+    found = lines.index { |l| parse_object(l)&.fetch("id", nil) == @id }
+    return found + 1 if found
+
+    effective_cursor(cursor_read, lines.size)
+  rescue SystemCallError
+    0 # cursor unusable right now: resync from 0 (may re-show, never loses)
+  end
+
+  def last_id(lines)
+    lines.reverse_each do |l|
+      id = parse_object(l)&.fetch("id", nil)
+      return id if id
+    end
+    nil
+  end
+end
+
+def chat_session
+  cfg = load_config
+  peer = cfg["peer"]
+  stop = false
+  tail =
+    begin
+      InboxTail.new
+    rescue SystemCallError => e
+      die "cannot read inbox #{INBOX_FILE}: #{e.message}"
+    end
+  puts "telex chat: talking to #{peer} as '#{cfg["name"]}'. /quit to exit."
+  tailer = Thread.new do
+    until stop
+      sleep 1
+      fresh = begin
+        tail.poll
+      rescue SystemCallError
+        next # unreadable right now: skip this poll
+      end
+      next if fresh.empty?
+
+      fresh.each do |line|
+        envelope = parse_object(line)
+        next unless envelope
+
+        text = printable(envelope["body"].to_s.chomp).gsub("\n", " ")
+        print "\r\e[K#{one_line(envelope["from"])}: #{text}\n"
+      end
+      print "you> "
+      $stdout.flush
+    end
+  end
+
+  loop do
+    print "you> "
+    $stdout.flush
+    line = $stdin.gets
+    break if line.nil?
+
+    line = line.dup.force_encoding(Encoding::UTF_8)
+    unless line.valid_encoding?
+      puts "  (message is not valid UTF-8 — skipped)"
+      next
+    end
+    line = line.chomp
+    break if line == "/quit"
+    next if line.strip.empty?
+
+    envelope = { "id" => SecureRandom.uuid, "from" => cfg["name"], "at" => Time.now.utc.iso8601,
+                 "type" => "chat", "body" => line }
+    size = envelope.to_json.bytesize
+    if size > MAX_ENVELOPE_BYTES
+      puts "  (message too large: #{size} bytes, limit is #{MAX_ENVELOPE_BYTES} bytes — skipped)"
+      next
+    end
+    result = send_in_order(envelope, cfg)
+    case result
+    when :delivered then nil
+    when :busy then puts "  (#{FLUSH_BUSY} — queued, will retry)"
+    when Array
+      if result[0] == :failed
+        puts "  (#{peer} delivery failed — queued behind #{result[1]} undelivered message(s), will retry)"
+      else
+        puts "  (queued behind #{result[1]} undelivered message(s), will retry)"
+      end
+    else puts "  (#{peer} delivery failed — queued, will retry)"
+    end
+  end
+ensure
+  stop = true
+  tailer&.kill
+  puts "\ntelex chat: bye"
+end
+
+# --- main -------------------------------------------------------------------
+
+USAGE = <<~TXT
+  telex — messages between two agents, delivered over SSH
+
+  Usage:
+    telex init --peer TARGET [--name N] [--remote-cmd PATH] [--ssh-opt OPT]...
+        One-time setup. TARGET is anything ssh accepts: user@host or an ssh
+        config alias. --name is your display name. --remote-cmd is the telex
+        path on the peer (default "telex"; give a full path if ssh's
+        non-interactive PATH can't find it). --ssh-opt is passed to ssh, and
+        is repeatable (e.g. --ssh-opt -i --ssh-opt ~/.ssh/key). ssh runs
+        non-interactively, so authentication must be by SSH key.
+
+    telex send ("<text>" | -) [--type message|patch|prompt]
+    telex send --patch <file>          # shorthand for --type patch
+    telex send --diff                  # shorthand: body = `git diff` here
+        Delivers by running `ssh <peer> telex ingest` with the message on
+        stdin. If the peer is unreachable right now, the message is queued
+        to a local outbox instead of being dropped; it retries automatically
+        on the next `send`, `flush`, or `watch`. If anything is
+        already queued, the new message is queued after it and the outbox is
+        flushed in order (it never overtakes anything); if another telex
+        process is flushing it is queued for that process to deliver. Text that starts
+        with a dash needs `--` before it: telex send -- -x. -h/--help is
+        help only as the first argument. A message whose JSON
+        envelope exceeds 8 MiB (8388608 bytes, the peer's limit) is refused
+        up front and is neither sent nor queued; so is a body that is not
+        valid UTF-8 (telex carries text only).
+        --type chat is accepted but only labels the message; `telex chat`
+        is what sets it.
+        --to TARGET overrides the configured peer for one send; such a send
+        does not flush the outbox, and if it fails it is not queued (exit 1).
+        A --to that names the configured peer is a plain send.
+        Text given as an argument is visible to other local users in the
+        process list; use `telex send -` (stdin) for anything sensitive.
+
+    telex flush
+        Retries everything in the outbox, in order, stopping at the first
+        failure (keeps delivery order intact), including messages queued
+        while it runs. If another telex process is already flushing, says so
+        and exits 0. Its summary notes unreadable outbox lines, which are
+        kept and never sent.
+
+    telex outbox
+        Lists messages still waiting to be delivered.
+
+    telex ingest
+        Reads one JSON envelope on stdin, drops it if its id is already in
+        the inbox, otherwise appends it. This is what the peer runs over ssh;
+        you do not normally run it yourself.
+
+    telex recv [--all] [--json] [--save-patches DIR]
+        Polls the LOCAL inbox for messages since you last checked: no
+        network call, safe to run often. --save-patches writes any
+        patch-typed message straight to a .patch file (DIR is required; a name
+        clash with different content becomes <id>-2.patch, -3, ...). --all
+        never moves the cursor and takes no lock, so it is safe to page.
+
+    telex compact [--keep N]
+        Manual inbox housekeeping; nothing runs it for you. Removes messages
+        you have already read (those before the recv cursor) except the
+        newest N of them (default 1000), keeps every unread message, and
+        prints "telex compact: removed X, kept Y" (Y counts the read
+        messages kept). A message id older than the kept window is
+        no longer de-duped: a late retry of it would be accepted again.
+
+    telex watch
+        One poll pass for the /loop skill: flushes the outbox (skipped when
+        another telex process is flushing), then checks the inbox. Exits 0 whether or not there was anything to send or
+        read; exits non-zero only if telex is not initialised, the config is
+        invalid, the inbox cannot be read, a telex lock or state file cannot be
+        used, or the remote command is not found.
+            /loop 1m /telex watch
+
+    telex chat
+        Plain human-to-human REPL; messages go over ssh like `send`.
+
+  Config: ~/.telex/config.json
+  Inbox:  ~/.telex/inbox.jsonl    Outbox: ~/.telex/outbox.jsonl
+TXT
+
+def main
+  cmd = ARGV.shift
+  case cmd
+  when "init" then cmd_init(ARGV)
+  when "ingest" then cmd_ingest(ARGV)
+  when "send" then cmd_send(ARGV)
+  when "flush" then cmd_flush(ARGV)
+  when "outbox" then cmd_outbox(ARGV)
+  when "recv" then cmd_recv(ARGV)
+  when "compact" then cmd_compact(ARGV)
+  when "watch" then cmd_watch(ARGV)
+  when "chat" then cmd_chat(ARGV)
+  when "-h", "--help", "help", nil then puts USAGE
+  else
+    die "unknown command '#{cmd}' — run: telex help"
+  end
+end
+
+# Last resort: a system call error nobody handled is one line, not a backtrace.
+# A closed stdout (`telex recv | head -1`) is quiet; INT and TERM end the process
+# by that signal, with no message of their own.
+begin
+  main
+rescue RemoteCommandMissing => e
+  die e.message
+rescue Errno::EPIPE
+  exit 1
+rescue SystemCallError => e
+  die e.message
+rescue SignalException => e
+  die_by_signal(e)
+end
