@@ -425,7 +425,7 @@ ok "the 1 MiB patch reached the peer" test "$(inbox_lines ovB)" = "$((ov_in_befo
 ruby -e 'puts "c" * (9 * 1024 * 1024); puts "chat-ok"' >"$T/bigchat.txt"
 FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/ovB" FAKE_SSH_LOG="$T/ov2.log" tx ovA chat <"$T/bigchat.txt" >"$T/ovchat.out" 2>"$T/ovchat.err"
 ok "chat skips an oversize line with a notice" grep -q 'too large' "$T/ovchat.out"
-ok "chat still sends the next line" test "$(inbox_lines ovB)" = "$((ov_in_before + 2))"
+ok "chat still sends the next line after an oversize one" test "$(inbox_lines ovB)" = "$((ov_in_before + 2))"
 ok "chat oversize line is not queued" test "$(outbox_lines ovA)" = "$ov_out_before"
 ok "chat oversize line leaves stderr empty" test ! -s "$T/ovchat.err"
 }
@@ -743,7 +743,7 @@ printf 'caf\303\251 ok\n' | u8_send - >/dev/null 2>&1
 ok "valid multi-byte UTF-8 still sends" test "$(inbox_lines u8B)" = "1"
 printf '\377\376\nu8-after\n' | FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/u8B" tx u8A chat >"$T/u8chat.out" 2>"$T/u8chat.err"
 ok "chat skips an invalid UTF-8 line with a notice" grep -qF '  (message is not valid UTF-8 — skipped)' "$T/u8chat.out"
-ok "chat still sends the next line" inbox_has u8B "u8-after"
+ok "chat still sends the next line after an invalid UTF-8 one" inbox_has u8B "u8-after"
 ok "chat invalid line is not queued" test "$(outbox_lines u8A)" = "0"
 fails "chat invalid UTF-8 has no backtrace" grep -qE 'Error|\.rb:[0-9]' "$T/u8chat.err"
 }
@@ -1024,7 +1024,7 @@ for combo in "--save-patches=$T/ddA/o1 --save-patches $T/ddA/o2" "--save-patches
   # shellcheck disable=SC2086
   dd_err="$(tx ddA recv $combo 2>&1 >/dev/null)"; dd_rc=$?
   ok "repeated --save-patches exits 1 ($(sed "s#$T/ddA/##g" <<<"$combo"))" test "$dd_rc" = "1"
-  ok "repeated --save-patches says so" grep -qxF 'telex: --save-patches given more than once' <<<"$dd_err"
+  ok "repeated --save-patches says so ($(sed "s#$T/ddA/##g" <<<"$combo"))" grep -qxF 'telex: --save-patches given more than once' <<<"$dd_err"
 done
 fails "repeated --save-patches creates no directory" test -e "$T/ddA/o1" -o -e "$T/ddA/o2"
 fails "recv --save-patches=-x dies" tx ddA recv --save-patches=-x
@@ -1342,7 +1342,7 @@ dup_kept="$(printf '%s' '{"id":"c5","body":"again"}' | tx cpH ingest 2>&1)"
 ok "a duplicate of a kept id is acked duplicate" grep -q '"duplicate":true' <<<"$dup_kept"
 ok "a duplicate of a kept id adds nothing" test "$(inbox_lines cpH)" = "2"
 dup_gone="$(printf '%s' '{"id":"c1","body":"again"}' | tx cpH ingest 2>&1)"
-ok "a duplicate of a removed id is accepted" test -n "$dup_gone" && ! grep -q 'duplicate' <<<"$dup_gone"
+ok "a duplicate of a removed id is accepted (acked, not flagged duplicate)" test -n "$dup_gone" -a "$(grep -c 'duplicate' <<<"$dup_gone")" = "0"
 ok "a duplicate of a removed id is appended" test "$(inbox_lines cpH)" = "3"
 
 # torn tail and unreadable lines
@@ -1416,12 +1416,14 @@ fails "chat does not replay old messages after a compaction" grep -qF 'body c' "
 fresh_machine cpN >/dev/null
 tx cpN init --peer user@host --name cpn >/dev/null 2>&1
 : >"$T/cpN.shown"
+cp_pids=()
 for w in 1 2 3 4; do
   ( for i in 1 2 3 4 5 6 7 8 9 10 11 12; do printf '{"id":"w%s-%s","body":"x"}' "$w" "$i" | tx cpN ingest >/dev/null 2>&1; done ) &
+  cp_pids+=($!)
 done
-cp_workers="$(jobs -p | tr '\n' ' ')"
+cp_workers_alive() { local wp; for wp in "${cp_pids[@]}"; do kill -0 "$wp" 2>/dev/null && return 0; done; return 1; }
 cp_rounds=0
-while kill -0 $(jobs -p | head -1) 2>/dev/null && [ "$cp_rounds" -lt 200 ]; do
+while cp_workers_alive && [ "$cp_rounds" -lt 400 ]; do
   tx cpN recv --json >>"$T/cpN.shown" 2>/dev/null
   tx cpN compact --keep 0 >/dev/null 2>&1
   cp_rounds=$((cp_rounds + 1))
@@ -1804,8 +1806,8 @@ tx hfB init --peer user@host --name hfb >/dev/null 2>&1
 export FAKE_PEER_HOME="$T/hfB"
 hf_usage="$(tx hfA help 2>&1)"
 for hf in -h --help; do
-  ok "send $hf prints the usage" test "$(tx hfA send "$hf" 2>&1)" = "$hf_usage"
-  ok "send $hf exits 0" tx hfA send "$hf"
+  ok "send $hf as the first argument prints the usage" test "$(tx hfA send "$hf" 2>&1)" = "$hf_usage"
+  ok "send $hf as the first argument exits 0" tx hfA send "$hf"
 done
 for hf_args in "review the -h flag" "some text --help" "--type prompt --help" "hello -h"; do
   # shellcheck disable=SC2086
@@ -1851,16 +1853,53 @@ if [ -n "$PART" ]; then
 fi
 
 JOBS="${TELEX_SMOKE_JOBS:-8}"
+PART_TIMEOUT="${TELEX_SMOKE_PART_TIMEOUT:-300}"
 order="$SLOW_FIRST"
 for p in $PARTS; do case " $SLOW_FIRST " in *" $p "*) ;; *) order="$order $p" ;; esac; done
+
+# Each part is started as the leader of its own process group, so a part that
+# hangs can be killed together with everything it spawned. The runner polls:
+# it starts parts while fewer than JOBS are running and, on every pass, kills
+# the group of any part that has run longer than PART_TIMEOUT seconds, leaving
+# a marker file that the report below turns into an explicit FAIL.
+run_pids=()
+run_parts=()
+run_starts=()
+alive() { kill -0 "$1" 2>/dev/null; }
+kill_group() { kill -TERM -- "-$1" 2>/dev/null; sleep 0.5; kill -KILL -- "-$1" 2>/dev/null; }
+reap() { # count running parts, killing those over the time limit
+  RUNNING=0
+  local i
+  for i in "${!run_pids[@]}"; do
+    alive "${run_pids[$i]}" || continue
+    if [ $((SECONDS - run_starts[i])) -ge "$PART_TIMEOUT" ]; then
+      : >"$T/timeout.${run_parts[$i]}"
+      kill_group "${run_pids[$i]}"
+      wait "${run_pids[$i]}" 2>/dev/null
+    else
+      RUNNING=$((RUNNING + 1))
+    fi
+  done
+}
+cleanup_groups() { local pid; for pid in "${run_pids[@]}"; do alive "$pid" && kill_group "$pid"; done; }
+trap 'cleanup_groups; rm -rf "$T"' EXIT
 for p in $order; do
-  while [ "$(jobs -r | wc -l | tr -d ' ')" -ge "$JOBS" ]; do sleep 0.1; done
-  TELEX_SMOKE_PART="$p" TELEX_SMOKE_T="$T" "$BASH" "${BASH_SOURCE[0]}" >"$T/out.$p" 2>&1 &
+  reap
+  while [ "$RUNNING" -ge "$JOBS" ]; do sleep 0.1; reap; done
+  ruby -e 'Process.setpgid(0, 0); exec(*ARGV)' env TELEX_SMOKE_PART="$p" TELEX_SMOKE_T="$T" "$BASH" "${BASH_SOURCE[0]}" >"$T/out.$p" 2>&1 &
+  run_pids+=($!)
+  run_parts+=("$p")
+  run_starts+=("$SECONDS")
 done
+reap
+while [ "$RUNNING" -gt 0 ]; do sleep 0.1; reap; done
 wait
 
 for p in $PARTS; do
-  if [ "$(tail -n 1 "$T/out.$p")" = "@@done" ]; then
+  if [ -f "$T/timeout.$p" ]; then
+    cat "$T/out.$p"
+    echo "FAIL part $p timed out after ${PART_TIMEOUT}s and was killed"
+  elif [ "$(tail -n 1 "$T/out.$p")" = "@@done" ]; then
     sed '$d' "$T/out.$p"
   else
     cat "$T/out.$p"

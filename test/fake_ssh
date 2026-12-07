@@ -82,7 +82,12 @@ case "${FAKE_SSH_MODE:-deliver}" in
     ;;
   hang)
     [ -n "${FAKE_HANG_PID_FILE:-}" ] && echo $$ >"$FAKE_HANG_PID_FILE"
-    exec sleep 120
+    # not exec: the EXIT trap (end line, temp file) must survive; TERM stops the
+    # sleep and exits through that trap
+    sleep 120 &
+    hang_child=$!
+    trap 'kill "$hang_child" 2>/dev/null; exit 143' TERM
+    wait "$hang_child"
     ;;
   *)
     echo "fake_ssh: unknown FAKE_SSH_MODE" >&2
