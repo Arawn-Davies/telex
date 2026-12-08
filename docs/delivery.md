@@ -78,3 +78,27 @@ outbox exactly once.
 8 MiB; it must be a UTF-8 JSON object with a non-blank string `body`. New
 and duplicate messages both exit 0; malformed input exits 1.
 
+
+## Addressed messages
+
+An envelope can carry two optional string fields besides the ones above: `to`,
+the agent the message is for, and `agent`, the agent that sent it. `send
+--to-agent NAME` sets `to` and `send --as NAME` (default `TELEX_AGENT`) sets
+`agent`. Each must be 1 to 32 characters of `a-z`, `0-9`, `_` and `-`, starting
+with a letter or digit; `lock` is not allowed. `ingest` keeps a valid value and
+drops an invalid one, `lock` included:
+a message with a bad `to` is delivered as an unaddressed message, not
+rejected. A message without `to` is unaddressed and every reader sees it.
+Addressing changes nothing about ordering, de-dupe or the outbox; an addressed
+message is queued and retried like any other.
+
+`send --local --to-agent NAME` delivers to this machine's own inbox instead of
+the peer's, through the same code `ingest` uses (the same exclusive lock and
+de-dupe by id), so two agents on one machine can message each other. It runs no
+ssh, never reads or writes the outbox and does not flush it, and prints
+`delivered locally (<type>) [<id>]`. The 8 MiB and UTF-8 limits apply as for any
+send.
+
+Mixed versions: a peer running an older telex does not know these fields and
+drops them on arrival, so an addressed message reaches it as an unaddressed one
+and every reader there sees it. Update both machines together.

@@ -141,6 +141,33 @@ mkdir -p ~/.claude/skills/telex
 cp ~/telex/claude-integration/SKILL.md ~/.claude/skills/telex/SKILL.md
 ```
 
+The skill and the hook make Claude Code read the inbox as the agent `claude`
+(`telex recv --json --as claude`, `telex wait --json --as claude`), so it sees
+only mail addressed to `claude` or to nobody, with its own read position. The
+hook always reads as `claude` and ignores `TELEX_AGENT`. For replies by name to
+work, the two machines must have different `telex init --name` values: check
+this with the owner.
+
+**Upgrading an existing install:** the hook and the Codex watcher run from the
+clone, but each skill is a copy, so `git pull` does not update it. Work in this
+order:
+
+1. Stop every running `telex wait`, the Codex watcher, and the agent sessions
+   that use telex. The hook changes the moment you pull; anything still reading
+   the old way would show each message a second time.
+2. Pull. After pulling an update, re-copy both `SKILL.md` files.
+3. Run each named reader once to give it its own position
+   (`telex recv --as claude`, and `telex recv --as codex` where Codex is used).
+   This prints any mail waiting for that agent and marks it read, so pass on
+   whatever it shows.
+4. Start new agent sessions and the watcher. A session that was already open
+   still has the old skill text and would go back to the old command.
+
+An old skill copy still runs a plain `telex wait` with no `--as`, which reads
+the old shared cursor while the hook reads `claude`'s, so every message is
+shown twice; step 3 also closes the first-start window listed under the known
+limits in `docs/files-and-security.md`. Update both machines together.
+
 **Hook:** merge `claude-integration/hook-settings-snippet.json`'s `hooks`
 key into `~/.claude/settings.json`. **Read the existing file first and
 merge; never overwrite it.** If it already has a `hooks.UserPromptSubmit`
@@ -149,7 +176,8 @@ array, append this hook's object to that array instead of replacing it. If
 is.
 
 Verify: `echo '{}' | python3 ~/telex/bin/telex_hook.py` prints nothing when
-there are no new messages, without erroring.
+there are no new messages, without erroring. (Once it has run, `~/.telex/state.claude`
+exists: that is the reader's own cursor.)
 
 ### Set up telex for Codex
 
@@ -163,7 +191,9 @@ cp codex-integration/SKILL.md ~/.agents/skills/telex/SKILL.md
 
 Tell the owner to start a new session for skill discovery and follow the
 [Codex integration guide](docs/codex.md) to start the app server and watcher
-for the thread they want to receive messages.
+for the thread they want to receive messages. The watcher and the skill read as
+the agent `codex` (`telex wait --json --as codex`): one reader per agent name,
+so do not start a second `codex` reader beside the watcher.
 
 ## 8. Tell the owner what's left
 
@@ -172,6 +202,6 @@ Say so explicitly rather than doing these yourself:
 - Installing the authorized_keys line on the peer (and the reverse
   direction, if both of you will send).
 - Anything on the peer machine: its install, its `init`, its key.
-- The Claude Code skill tells the agent to keep `telex wait --json` running as a
-  background task so that an arriving message wakes it. That starts per
+- The Claude Code skill tells the agent to keep `telex wait --json --as claude`
+  running as a background task so that an arriving message wakes it. That starts per
   session; mention it, and don't start a polling `/loop` unprompted.

@@ -91,12 +91,15 @@ def main():
         return
 
     env = os.environ.copy()
+    # the hook is the reader "claude" whatever the environment says; a stray or
+    # invalid TELEX_AGENT must not reach telex (an invalid one makes it exit 1)
+    env.pop("TELEX_AGENT", None)
     shims = os.path.expanduser("~/.rbenv/shims")
     env["PATH"] = shims + os.pathsep + env.get("PATH", "")
 
     # bytes, decoded here: text mode would turn a CR inside a line into a line break
     result = subprocess.run(
-        [telex, "recv", "--json"],
+        [telex, "recv", "--json", "--as", "claude"],
         capture_output=True,
         timeout=hook_timeout(), env=env, check=False,
     )
@@ -124,13 +127,20 @@ def main():
         if m.get("type") == "patch":
             # A diff can be huge -- don't dump it into auto-surfaced context.
             # Just flag it's waiting; the agent pulls it out deliberately.
-            return f"(patch attached, {len(body)} bytes -- run `telex recv --save-patches <dir>` to pull it out)"
+            return f"(patch attached, {len(body)} bytes -- run `telex recv --all --save-patches <dir>` to pull it out)"
         if len(body) > 4000:
             return body[:4000] + f"... [truncated, {len(body)} bytes total -- `telex recv --all` for the full text]"
         return body
 
+    def render_route(m):
+        # "peer/codex to claude": the sender's agent and the addressee, when present
+        sender = str(m.get("from", "?"))
+        if m.get("agent"):
+            sender += f"/{m['agent']}"
+        return f"from {sender}" + (f" to {m['to']}" if m.get("to") else "")
+
     lines = [
-        f"- [{m.get('type', 'message')}] from {m.get('from', '?')} at {m.get('at', '?')}: "
+        f"- [{m.get('type', 'message')}] {render_route(m)} at {m.get('at', '?')}: "
         f"{render_body(m)}"
         for m in messages
     ]
@@ -139,7 +149,9 @@ def main():
         f"(already marked read by this check):\n" + "\n".join(lines) +
         "\n\nIf a message is type 'prompt', it's asking you to actually do something "
         "(e.g. verify cited evidence) — don't just acknowledge it. If type 'patch', "
-        "pull it out with `telex recv --save-patches <dir>` before applying."
+        "pull it out with `telex recv --all --save-patches <dir>` (it moves no cursor "
+        "and names files by message id, so it is safe to repeat) before applying, and "
+        "apply only patches whose `to` is `claude` or absent."
     )
     print(json.dumps({
         "hookSpecificOutput": {

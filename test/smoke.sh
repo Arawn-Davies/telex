@@ -582,8 +582,8 @@ ARGV.each do |file|
     end
   end
 end
-' "$(tx a help)" "$ROOT/codex-integration/SKILL.md" "$ROOT/docs/codex.md" 2>&1)"
-ok "Codex integration docs only use telex options listed in help" test -z "$codex_docs_options"
+' "$(tx a help)" "$ROOT/README.md" "$ROOT"/docs/*.md "$ROOT/claude-integration/SKILL.md" "$ROOT/codex-integration/SKILL.md" "$ROOT/CLAUDE.md" 2>&1)"
+ok "README, docs, both skills and CLAUDE.md only use telex options listed in help" test -z "$codex_docs_options"
 [ -n "$codex_docs_options" ] && printf '     unknown: %s\n' "$codex_docs_options"
 [ -n "$docs_cmds" ] && echo "$docs_cmds" | sed 's/^/     unknown: /'
 }
@@ -3099,12 +3099,934 @@ ok "[wait] SKILL.md tells the agent to keep telex wait running in the background
 fails "[wait] SKILL.md no longer tells the agent to drive watch with /loop" grep -q '/loop 1m /telex watch' "$ROOT/claude-integration/SKILL.md"
 }
 
+part_p32() {
+# ---- agent addressing: the `to` and `agent` envelope fields, send --to-agent / --as
+fresh_machine aaA >/dev/null; fresh_machine aaB >/dev/null
+tx aaA init --peer user@host --name aaa >/dev/null 2>&1
+aa_send() { FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/aaB" tx aaA send "$@"; }
+# aa_last: the newest peer inbox line, as a file of its own for json_get
+aa_last() { tail -n 1 "$T/aaB/inbox.jsonl" >"$T/aa.last"; }
+aa_count() { inbox_lines aaB; }
+
+aa_send --to-agent codex --as claude "addressed" >/dev/null 2>&1; aa_last
+ok "[agent] send --to-agent stores to on the peer" test "$(json_get "$T/aa.last" to)" = "codex"
+ok "[agent] send --as stores agent on the peer" test "$(json_get "$T/aa.last" agent)" = "claude"
+ok "[agent] the body is unchanged" test "$(json_get "$T/aa.last" body)" = "addressed"
+
+TELEX_AGENT=claude aa_send "from env" >/dev/null 2>&1; aa_last
+ok "[agent] TELEX_AGENT supplies agent when --as is absent" test "$(json_get "$T/aa.last" agent)" = "claude"
+ok "[agent] TELEX_AGENT does not set to" test "$(json_get "$T/aa.last" to)" = "MISSING"
+TELEX_AGENT=claude aa_send --as codex "override" >/dev/null 2>&1; aa_last
+ok "[agent] --as overrides TELEX_AGENT" test "$(json_get "$T/aa.last" agent)" = "codex"
+
+aa_send "plain" >/dev/null 2>&1; aa_last
+ok "[agent] a plain send stores no to" test "$(json_get "$T/aa.last" to)" = "MISSING"
+ok "[agent] a plain send stores no agent" test "$(json_get "$T/aa.last" agent)" = "MISSING"
+
+TELEX_AGENT='' aa_send "empty env" >/dev/null 2>&1; aa_last
+ok "[agent] an empty TELEX_AGENT is treated as unset" test "$(json_get "$T/aa.last" agent)" = "MISSING"
+
+aa_before="$(aa_count)"
+aa_bad() { # DESC ARGS...: exits 1, says invalid agent name, delivers and queues nothing
+  local desc="$1" out rc; shift
+  out="$(aa_send "$@" "x" 2>&1 >/dev/null)"; rc=$?
+  ok "[agent] $desc exits 1" test "$rc" = "1"
+  ok "[agent] $desc says invalid agent name" grep -q 'invalid agent name' <<<"$out"
+}
+aa_bad "--to-agent Bad!" --to-agent 'Bad!'
+aa_bad "--to-agent empty" --to-agent ''
+aa_bad "--as UPPER" --as UPPER
+aa_bad "--to-agent lock" --to-agent lock
+aa_bad "--as lock" --as lock
+aa_bad "a 33-character name" --as "$(printf 'a%.0s' $(seq 1 33))"
+ok "[agent] a 32-character name is accepted" aa_send --as "$(printf 'a%.0s' $(seq 1 32))" "long ok"
+aa_before=$((aa_before + 1))
+ok "[agent] nothing invalid reached the peer" test "$(aa_count)" = "$aa_before"
+ok "[agent] nothing invalid was queued" test "$(outbox_lines aaA)" = "0"
+
+aa_env_err="$(TELEX_AGENT='Bad!' aa_send "x" 2>&1 >/dev/null)"; aa_env_rc=$?
+ok "[agent] an invalid TELEX_AGENT exits 1" test "$aa_env_rc" = "1"
+ok "[agent] and names TELEX_AGENT" grep -q 'invalid agent name: Bad! (TELEX_AGENT)' <<<"$aa_env_err"
+aa_as_err="$(aa_send --as 'Bad!' "x" 2>&1 >/dev/null)"
+ok "[agent] an invalid --as names --as" grep -q 'invalid agent name: Bad! (--as)' <<<"$aa_as_err"
+
+# ingest keeps valid to/agent and drops invalid ones
+printf '{"id":"aai1","from":"p","type":"message","body":"v","to":"Bad!","agent":"x y"}' >"$T/aa.i1"
+printf '{"id":"aai2","from":"p","type":"message","body":"v","to":7,"agent":["a"]}' >"$T/aa.i2"
+printf '{"id":"aai3","from":"p","type":"message","body":"v","to":"codex","agent":"claude"}' >"$T/aa.i3"
+printf '{"id":"aai4","from":"p","type":"message","body":"v","to":"lock"}' >"$T/aa.i4"
+for n in 1 2 3 4; do ingest_in aaB "$T/aa.i$n" >/dev/null 2>&1; tail -n 1 "$T/aaB/inbox.jsonl" >"$T/aa.o$n"; done
+ok "[agent] ingest drops an invalid to" test "$(json_get "$T/aa.o1" to)" = "MISSING"
+ok "[agent] ingest drops an invalid agent" test "$(json_get "$T/aa.o1" agent)" = "MISSING"
+ok "[agent] ingest still stores the message with invalid fields" test "$(json_get "$T/aa.o1" body)" = "v"
+ok "[agent] ingest drops a non-string to" test "$(json_get "$T/aa.o2" to)" = "MISSING"
+ok "[agent] ingest drops a non-string agent" test "$(json_get "$T/aa.o2" agent)" = "MISSING"
+ok "[agent] ingest keeps a valid to" test "$(json_get "$T/aa.o3" to)" = "codex"
+ok "[agent] ingest keeps a valid agent" test "$(json_get "$T/aa.o3" agent)" = "claude"
+ok "[agent] ingest drops the reserved name lock" test "$(json_get "$T/aa.o4" to)" = "MISSING"
+
+# a queued addressed message keeps its fields through flush
+aa_n="$(aa_count)"
+FAKE_SSH_MODE=down FAKE_PEER_HOME="$T/aaB" tx aaA send --to-agent codex --as claude "queued addressed" >/dev/null 2>&1
+ok "[agent] an addressed send while the peer is down is queued" test "$(outbox_lines aaA)" = "1"
+FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/aaB" tx aaA flush >/dev/null 2>&1; aa_last
+ok "[agent] the flushed message arrived" test "$(json_get "$T/aa.last" body)" = "queued addressed"
+ok "[agent] it kept to" test "$(json_get "$T/aa.last" to)" = "codex"
+ok "[agent] it kept agent" test "$(json_get "$T/aa.last" agent)" = "claude"
+
+aa_help="$(tx aaA help 2>&1)"
+ok "[agent] help lists --to-agent" grep -q -- '--to-agent' <<<"$aa_help"
+ok "[agent] help lists --as under send" grep -q -- '--as NAME' <<<"$aa_help"
+}
+
+part_p33() {
+# ---- agent addressing: named readers with their own cursor (recv, wait, watch)
+# rd_in MACHINE ID [TO] [TYPE] [AGENT]: ingest an envelope with body "body ID"
+rd_in() {
+  ruby -Eutf-8 -rjson -e 'h = { "id" => ARGV[0], "from" => "peer", "at" => "t", "type" => (ARGV[2].to_s.empty? ? "message" : ARGV[2]), "body" => "body #{ARGV[0]}" }
+    h["to"] = ARGV[1] unless ARGV[1].to_s.empty?
+    h["agent"] = ARGV[3] unless ARGV[3].to_s.empty?
+    File.write(ARGV[4], JSON.generate(h))' "$2" "${3:-}" "${4:-}" "${5:-}" "$T/$2.json"
+  ingest_in "$1" "$T/$2.json" >/dev/null 2>&1
+}
+# rd_ids FILE: the ids in a --json output, comma-joined
+rd_ids() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }.join(",")' "$1"; }
+# rd_read MACHINE ARGS...: recv --json with ARGS, as the comma-joined ids (warnings dropped)
+rd_read() { local m="$1"; shift; tx "$m" recv --json "$@" >"$T/rd.read" 2>/dev/null; rd_ids "$T/rd.read"; }
+# rd_lines TEXT: the number of lines in TEXT
+rd_lines() { printf '%s\n' "$1" | grep -c ''; }
+
+fresh_machine rdA >/dev/null
+tx rdA init --peer user@host --name rda >/dev/null 2>&1
+rd_in rdA u1; rd_in rdA c1 claude; rd_in rdA x1 codex; rd_in rdA u2; rd_in rdA c2 claude; rd_in rdA x2 codex
+ok "[reader] --as claude shows its own and unaddressed mail, in order" test "$(rd_read rdA --as claude)" = "u1,c1,u2,c2"
+ok "[reader] --as codex shows its own and unaddressed mail, in order" test "$(rd_read rdA --as codex)" = "u1,x1,u2,x2"
+ok "[reader] the legacy reader shows all six" test "$(rd_read rdA)" = "u1,c1,x1,u2,c2,x2"
+ok "[reader] a second --as claude prints nothing" test -z "$(tx rdA recv --json --as claude 2>&1)"
+ok "[reader] a second --as codex prints nothing" test -z "$(tx rdA recv --json --as codex 2>&1)"
+ok "[reader] a second plain recv prints nothing" test -z "$(tx rdA recv --json 2>&1)"
+ok "[reader] state.claude holds the line count" test "$(cat "$T/rdA/state.claude")" = "6"
+ok "[reader] state.codex holds the line count" test "$(cat "$T/rdA/state.codex")" = "6"
+
+# --all ignores the filter and moves no cursor
+rd_in rdA c3 claude
+rd_before="$(cat "$T/rdA/state.claude")"
+ok "[reader] recv --all --as claude shows every message" test "$(rd_read rdA --all --as claude)" = "u1,c1,x1,u2,c2,x2,c3"
+ok "[reader] recv --all leaves state.claude alone" test "$(cat "$T/rdA/state.claude")" = "$rd_before"
+ok "[reader] the message is still unread for claude afterwards" test "$(rd_read rdA --as claude)" = "c3"
+
+# interleaved readers on one inbox: nothing missed, nothing twice
+fresh_machine rdI >/dev/null
+tx rdI init --peer user@host --name rdi >/dev/null 2>&1
+: >"$T/rd.ic"; : >"$T/rd.ix"
+for rd_i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  case $((rd_i % 3)) in 0) rd_to= ;; 1) rd_to=claude ;; 2) rd_to=codex ;; esac
+  rd_in rdI "i$rd_i" "$rd_to"
+  if [ $((rd_i % 2)) = 1 ]; then tx rdI recv --json --as claude >>"$T/rd.ic" 2>/dev/null; else tx rdI recv --json --as codex >>"$T/rd.ix" 2>/dev/null; fi
+done
+tx rdI recv --json --as claude >>"$T/rd.ic" 2>/dev/null; tx rdI recv --json --as codex >>"$T/rd.ix" 2>/dev/null
+ok "[reader] interleaved: claude got its addressed and unaddressed ids once each, in order" test "$(rd_ids "$T/rd.ic")" = "i1,i3,i4,i6,i7,i9,i10,i12"
+ok "[reader] interleaved: codex got its addressed and unaddressed ids once each, in order" test "$(rd_ids "$T/rd.ix")" = "i2,i3,i5,i6,i8,i9,i11,i12"
+
+# first use: a new reader starts where the legacy cursor is
+fresh_machine rdF >/dev/null
+tx rdF init --peer user@host --name rdf >/dev/null 2>&1
+rd_in rdF f1; rd_in rdF f2; rd_in rdF f3
+tx rdF recv >/dev/null 2>&1
+ok "[reader] first use: --as claude prints nothing past the legacy cursor" test -z "$(tx rdF recv --json --as claude 2>&1)"
+ok "[reader] first use: a read that shows nothing pins state.claude at the legacy value" test "$(cat "$T/rdF/state.claude" 2>/dev/null)" = "3"
+ok "[reader] first use: another reader also starts there and pins its own" test -z "$(tx rdF recv --json --as codex 2>&1)" -a "$(cat "$T/rdF/state.codex" 2>/dev/null)" = "3"
+ok "[reader] first use: the legacy state is unchanged by the pin" test "$(cat "$T/rdF/state")" = "3"
+rd_in rdF f4
+ok "[reader] first use: a later unaddressed message is shown" test "$(rd_read rdF --as claude)" = "f4"
+ok "[reader] first use: state.claude now exists with the count" test "$(cat "$T/rdF/state.claude")" = "4"
+ok "[reader] the legacy cursor is unchanged by a named reader" test "$(cat "$T/rdF/state")" = "3"
+
+# a named reader pins its cursor on first use: later legacy reads do not move it
+fresh_machine rdR >/dev/null
+tx rdR init --peer user@host --name rdr >/dev/null 2>&1
+rd_in rdR m1
+tx rdR recv >/dev/null 2>&1
+ok "[reader] pin: the first named read shows nothing" test -z "$(tx rdR recv --json --as codex 2>&1)"
+ok "[reader] pin: and created state.codex" test "$(cat "$T/rdR/state.codex" 2>/dev/null)" = "1"
+rd_in rdR x1 codex
+tx rdR recv >/dev/null 2>&1
+ok "[reader] pin: a legacy recv in between does not hide codex's mail" test "$(rd_read rdR --as codex)" = "x1"
+ok "[reader] pin: and it is shown once only" test -z "$(rd_read rdR --as codex)"
+fresh_machine rdQ >/dev/null
+tx rdQ init --peer user@host --name rdq >/dev/null 2>&1
+tx rdQ recv --all --as claude >/dev/null 2>&1
+ok "[reader] pin: recv --all --as claude creates no state.claude" test ! -e "$T/rdQ/state.claude"
+
+# the same through wait
+fresh_machine rdS >/dev/null
+tx rdS init --peer user@host --name rds >/dev/null 2>&1
+rd_in rdS m1
+tx rdS recv >/dev/null 2>&1
+tx rdS wait --json --as codex --timeout 30 >"$T/rd.s.out" 2>/dev/null &
+rd_pid=$!
+rd_i=0; while [ ! -e "$T/rdS/state.codex" ] && [ "$rd_i" -lt 100 ]; do sleep 0.1; rd_i=$((rd_i + 1)); done
+ok "[reader] pin: wait --as codex creates state.codex at start-up" test "$(cat "$T/rdS/state.codex" 2>/dev/null)" = "1"
+rd_in rdS x1 codex
+tx rdS recv >/dev/null 2>&1
+wait "$rd_pid"; rd_rc=$?
+ok "[reader] pin: wait returns 0 with a legacy recv running at about the same time" test "$rd_rc" = "0"
+ok "[reader] pin: and shows codex's message" test "$(rd_ids "$T/rd.s.out")" = "x1"
+fresh_machine rdT >/dev/null
+tx rdT init --peer user@host --name rdt >/dev/null 2>&1
+tx rdT wait --as codex --timeout 1 >/dev/null 2>&1; rd_rc=$?
+ok "[reader] pin: wait --as codex on a quiet home exits 2" test "$rd_rc" = "2"
+ok "[reader] pin: and left state.codex at the legacy value" test "$(cat "$T/rdT/state.codex" 2>/dev/null)" = "0"
+
+# a busy state.lock: wait still times out on time, and pins once the lock is free
+fresh_machine rdU >/dev/null
+tx rdU init --peer user@host --name rdu >/dev/null 2>&1
+# the holder keeps the lock until the test creates the gate file (after wait has exited),
+# so nothing depends on how long wait takes; its own 120 s deadline only stops a leaked one
+ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT); f.flock(File::LOCK_EX); File.write(ARGV[1], "held")
+  i = 0; (sleep 0.05; i += 1) until File.exist?(ARGV[2]) || i > 2400
+  File.write(ARGV[3], "released") if File.exist?(ARGV[2])' "$T/rdU/state.lock" "$T/rd.u.held" "$T/rd.u.gate" "$T/rd.u.released" &
+rd_holder=$!
+wait_for "$T/rd.u.held" held
+# wait runs in the background and is polled with a deadline: if it queued for the lock it
+# would still be running at the deadline, and the gate is opened so nothing leaks
+tx rdU wait --as codex --timeout 1 >/dev/null 2>&1 &
+rd_w=$!
+rd_i=0; rd_hung=0
+while kill -0 "$rd_w" 2>/dev/null; do
+  rd_i=$((rd_i + 1))
+  if [ "$rd_i" -gt 600 ]; then rd_hung=1; : >"$T/rd.u.gate"; break; fi
+  sleep 0.1
+done
+wait "$rd_w"; rd_rc=$?
+ok "[reader] pin: wait --as codex times out, exit 2, with state.lock held" test "$rd_rc" = "2"
+ok "[reader] pin: without waiting for the lock" test "$rd_hung" = "0"
+ok "[reader] pin: and pinned nothing meanwhile" test ! -e "$T/rdU/state.codex"
+: >"$T/rd.u.gate"
+wait "$rd_holder" 2>/dev/null
+ok "[reader] pin: the holder kept the lock until the test released it" test -e "$T/rd.u.released"
+tx rdU wait --as codex --timeout 1 >/dev/null 2>&1
+ok "[reader] pin: a later wait pins" test -e "$T/rdU/state.codex"
+rd_in rdU u1 codex
+ok "[reader] pin: and works" test "$(rd_ids <(tx rdU wait --json --as codex --timeout 5 2>/dev/null))" = "u1"
+
+# wait --as started while state.lock is busy keeps the position it started from: a
+# legacy recv queued on the lock reads codex's message first and must not hide it
+fresh_machine rdV >/dev/null
+tx rdV init --peer user@host --name rdv >/dev/null 2>&1
+rd_in rdV m1
+tx rdV recv >/dev/null 2>&1
+ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 0.05 until File.exist?(ARGV[2]); sleep 0.3' "$T/rdV/state.lock" "$T/rd.v.held" "$T/rd.v.gate" &
+rd_holder=$!
+wait_for "$T/rd.v.held" held
+# wait takes its start-up snapshot before its first sleep, and nothing on its path
+# sleeps earlier: a stand-in library marks that first sleep, which is the event
+# that the snapshot has been taken
+mkdir -p "$T/rdlib"
+cat >"$T/rdlib/rdsleep.rb" <<'RB'
+module RdFirstSleep
+  def sleep(*args)
+    unless $rd_slept
+      $rd_slept = true
+      File.write(ENV.fetch("RD_SLEEP_MARK"), "slept")
+    end
+    super
+  end
+end
+Object.prepend(RdFirstSleep)
+RB
+RD_SLEEP_MARK="$T/rd.v.slept" TELEX_HOME="$T/rdV" TELEX_SSH="$ROOT/test/fake_ssh" ruby -I "$T/rdlib" -rrdsleep "$ROOT/bin/telex" wait --json --as codex --timeout 20 >"$T/rd.v.out" 2>/dev/null &
+rd_pid=$!
+ok "[reader] race: the stand-in was loaded and wait has taken its snapshot (first sleep)" wait_for "$T/rd.v.slept" slept 300
+rd_in rdV x1 codex
+tx rdV recv >"$T/rd.v.legacy" 2>&1 &
+rd_lpid=$!
+ok "[reader] race: the legacy recv is queued on the busy lock" kill -0 "$rd_lpid"
+ok "[reader] race: the legacy cursor has not moved" test "$(cat "$T/rdV/state")" = "1"
+ok "[reader] race: wait has not pinned past anything" test ! -e "$T/rdV/state.codex"
+: >"$T/rd.v.gate"
+wait "$rd_holder" 2>/dev/null; wait "$rd_lpid" 2>/dev/null; wait "$rd_pid"; rd_rc=$?
+ok "[reader] race: the legacy recv showed x1" grep -q 'body x1' "$T/rd.v.legacy"
+ok "[reader] race: wait exits 0" test "$rd_rc" = "0"
+rd_all="$(cat "$T/rd.v.out"; tx rdV recv --json --as codex 2>/dev/null)"
+ok "[reader] race: codex gets x1 exactly once, from wait or the next recv" test "$(grep -c '"id":"x1"' <<<"$rd_all")" = "1"
+
+# wait's start-up position is a line index in the inbox file of that moment. A
+# compact in the window before the pin renames a new inbox into place and moves
+# every cursor file, but not wait's snapshot: wait must then start from 0 (at worst
+# a repeat), never skip what arrives later. A stand-in makes only wait's own
+# non-blocking state.lock attempts fail until a gate file exists (compact and every
+# other command lock as usual); rdsleep marks wait's first sleep, after the snapshot.
+cat >"$T/rdlib/rdbusy.rb" <<'RB'
+module RdBusyStateLock
+  def flock(op)
+    return false if path.end_with?("state.lock") && (op & File::LOCK_NB) != 0 && !File.exist?(ENV.fetch("RD_GATE"))
+
+    super
+  end
+end
+File.prepend(RdBusyStateLock)
+RB
+# rd_cwait MACHINE: start wait --json --as codex under both stand-ins; pid in rd_pid
+rd_cwait() {
+  RD_GATE="$T/$1.cw.gate" RD_SLEEP_MARK="$T/$1.cw.slept" TELEX_HOME="$T/$1" TELEX_SSH="$ROOT/test/fake_ssh" \
+    ruby -I "$T/rdlib" -rrdsleep -rrdbusy "$ROOT/bin/telex" wait --json --as codex --timeout 15 >"$T/$1.cw.out" 2>/dev/null &
+  rd_pid=$!
+}
+# rd_crace MACHINE ID [TO]: m1 read by the legacy reader, wait --as codex snapshots
+# cursor 1, compact --keep 0 empties the inbox, ID (to TO) arrives, the gate opens
+rd_crace() {
+  fresh_machine "$1" >/dev/null
+  tx "$1" init --peer user@host --name "$1" >/dev/null 2>&1
+  rd_in "$1" m1
+  tx "$1" recv >/dev/null 2>&1
+  rd_cwait "$1"
+  ok "[reader] compact race $2: wait has taken its snapshot (first sleep)" wait_for "$T/$1.cw.slept" slept 300
+  ok "[reader] compact race $2: compact removes the read line" test "$(tx "$1" compact --keep 0 2>&1)" = "telex compact: removed 1, kept 0"
+  ok "[reader] compact race $2: wait has not pinned" test ! -e "$T/$1/state.codex"
+  rd_in "$1" "$2" "${3:-}"
+  : >"$T/$1.cw.gate"
+  wait "$rd_pid"; rd_rc=$?
+  ok "[reader] compact race $2: wait exits 0" test "$rd_rc" = "0"
+  ok "[reader] compact race $2: and shows $2" test "$(rd_ids "$T/$1.cw.out")" = "$2"
+  ok "[reader] compact race $2: state.codex is the inbox line count" test "$(cat "$T/$1/state.codex" 2>/dev/null)" = "$(inbox_lines "$1")"
+  ok "[reader] compact race $2: a following recv --as codex prints nothing" test -z "$(tx "$1" recv --json --as codex 2>&1)"
+}
+rd_crace rdX y1 codex
+rd_crace rdY y2
+
+# compact removes nothing in the window (claude's cursor is 0): no new inbox file,
+# line indices unchanged, so the snapshot holds and read lines are not shown again
+fresh_machine rdZ >/dev/null
+tx rdZ init --peer user@host --name rdz >/dev/null 2>&1
+tx rdZ recv --as claude >/dev/null 2>&1
+rd_in rdZ m1
+rd_in rdZ m2
+tx rdZ recv >/dev/null 2>&1
+rd_cwait rdZ
+ok "[reader] compact keeps all: wait has taken its snapshot (first sleep)" wait_for "$T/rdZ.cw.slept" slept 300
+ok "[reader] compact keeps all: compact removes nothing" test "$(tx rdZ compact --keep 0 2>&1 | head -1)" = "telex compact: removed 0, kept 0"
+rd_in rdZ y3 codex
+: >"$T/rdZ.cw.gate"
+wait "$rd_pid"; rd_rc=$?
+ok "[reader] compact keeps all: wait exits 0" test "$rd_rc" = "0"
+ok "[reader] compact keeps all: and shows only y3, not the read m1 and m2" test "$(rd_ids "$T/rdZ.cw.out")" = "y3"
+ok "[reader] compact keeps all: state.codex is the inbox line count" test "$(cat "$T/rdZ/state.codex" 2>/dev/null)" = "3"
+
+# two compactions in the window: the second new inbox file must not pass for the
+# one wait started from (a file system may give it the first file's inode number)
+fresh_machine rdW >/dev/null
+tx rdW init --peer user@host --name rdw >/dev/null 2>&1
+rd_in rdW m1
+tx rdW recv >/dev/null 2>&1
+rd_cwait rdW
+ok "[reader] two compacts: wait has taken its snapshot (first sleep)" wait_for "$T/rdW.cw.slept" slept 300
+ok "[reader] two compacts: the first removes m1" test "$(tx rdW compact --keep 0 2>&1)" = "telex compact: removed 1, kept 0"
+rd_in rdW n1
+tx rdW recv >/dev/null 2>&1
+ok "[reader] two compacts: the second removes n1" test "$(tx rdW compact --keep 0 2>&1)" = "telex compact: removed 1, kept 0"
+rd_in rdW y4 codex
+: >"$T/rdW.cw.gate"
+wait "$rd_pid"; rd_rc=$?
+ok "[reader] two compacts: wait exits 0" test "$rd_rc" = "0"
+ok "[reader] two compacts: and shows y4" test "$(rd_ids "$T/rdW.cw.out")" = "y4"
+
+# only mail for another agent: recv says so, wait does not wake
+fresh_machine rdB >/dev/null
+tx rdB init --peer user@host --name rdb >/dev/null 2>&1
+rd_in rdB o1 codex
+rd_out="$(tx rdB recv --as claude 2>&1)"; rd_rc=$?
+ok "[reader] recv --as claude with only codex mail: exit 0" test "$rd_rc" = "0"
+ok "[reader] and says (no new messages)" test "$rd_out" = "(no new messages)"
+rd_out="$(tx rdB wait --as claude --timeout 1 2>&1)"; rd_rc=$?
+ok "[reader] wait --as claude with only codex mail times out, exit 2" test "$rd_rc" = "2"
+ok "[reader] and prints nothing" test -z "$rd_out"
+printf 'not json\n' >>"$T/rdB/inbox.jsonl"
+tx rdB wait --json --as claude --timeout 30 >"$T/rd.w.out" 2>"$T/rd.w.err" &
+rd_pid=$!
+ok "[reader] wait --as claude has finished its first look (marker warning)" wait_for "$T/rd.w.err" 'skipping unreadable inbox line' 300
+ok "[reader] and goes on blocking" kill -0 "$rd_pid"
+rd_in rdB o2 claude
+wait "$rd_pid"; rd_rc=$?
+ok "[reader] a message for claude wakes it, exit 0" test "$rd_rc" = "0"
+ok "[reader] and shows that message only" test "$(rd_ids "$T/rd.w.out")" = "o2"
+ok "[reader] codex still finds its message" test "$(rd_read rdB --as codex)" = "o1"
+
+# a message for codex arriving during the block does not wake claude's wait
+fresh_machine rdC >/dev/null
+tx rdC init --peer user@host --name rdc >/dev/null 2>&1
+printf 'not json\n' >>"$T/rdC/inbox.jsonl"
+tx rdC wait --json --as claude --timeout 60 >"$T/rd.c.out" 2>"$T/rd.c.err" &
+rd_pid=$!
+wait_for "$T/rd.c.err" 'skipping unreadable inbox line 1' 300
+# an unreadable line wakes the wait, so a warning means it has looked and is blocking again
+rd_in rdC k1 codex
+printf 'second marker\n' >>"$T/rdC/inbox.jsonl"
+ok "[reader] wait looked at the inbox again after codex's message (second marker)" wait_for "$T/rd.c.err" 'skipping unreadable inbox line 3' 300
+ok "[reader] wait --as claude stays blocked for codex mail" kill -0 "$rd_pid"
+ok "[reader] and printed nothing on stdout" test ! -s "$T/rd.c.out"
+ok "[reader] codex then reads that message" test "$(rd_read rdC --as codex)" = "k1"
+kill "$rd_pid" 2>/dev/null; wait "$rd_pid" 2>/dev/null
+
+# a hand-appended line with an invalid to is shown to every reader
+fresh_machine rdD >/dev/null
+tx rdD init --peer user@host --name rdd >/dev/null 2>&1
+printf '{"id":"bad1","from":"p","type":"message","body":"b","to":"Bad!"}\n' >>"$T/rdD/inbox.jsonl"
+ok "[reader] an invalid to is shown to claude" test "$(rd_read rdD --as claude)" = "bad1"
+ok "[reader] an invalid to is shown to codex" test "$(rd_read rdD --as codex)" = "bad1"
+ok "[reader] an invalid to is shown to the legacy reader" test "$(rd_read rdD)" = "bad1"
+
+# invalid reader names
+for rd_bad in lock 'Bad!'; do
+  rd_out="$(tx rdD recv --as "$rd_bad" 2>&1)"; rd_rc=$?
+  ok "[reader] recv --as $rd_bad exits 1" test "$rd_rc" = "1"
+  ok "[reader] recv --as $rd_bad says invalid agent name" grep -q 'invalid agent name' <<<"$rd_out"
+done
+ok "[reader] state.lock holds no digits afterwards" test -z "$(tr -dc '0-9' <"$T/rdD/state.lock")"
+rd_out="$(tx rdD recv --as $'a\nb' 2>&1)"; rd_rc=$?
+ok "[reader] --as with a newline exits 1" test "$rd_rc" = "1"
+ok "[reader] and gives a one-line error" test "$(rd_lines "$rd_out")" = "1"
+rd_out="$(tx rdD send --to-agent $'a\nb' x 2>&1)"
+ok "[reader] --to-agent with a newline gives a one-line error" test "$(rd_lines "$rd_out")" = "1"
+rd_out="$(TELEX_AGENT=$'a\x01b' tx rdD recv 2>&1)"
+ok "[reader] TELEX_AGENT with a control character gives a one-line error" test "$(rd_lines "$rd_out")" = "1"
+for rd_w in wait watch; do
+  tx rdD $rd_w --as 'Bad!' >"$T/rd.bw" 2>&1; rd_rc=$?
+  ok "[reader] $rd_w --as Bad! exits 1" test "$rd_rc" = "1"
+  ok "[reader] $rd_w --as Bad! says invalid agent name" grep -q 'invalid agent name' "$T/rd.bw"
+done
+
+# damaged named cursors
+fresh_machine rdG >/dev/null
+tx rdG init --peer user@host --name rdg >/dev/null 2>&1
+rd_in rdG g1 claude; rd_in rdG g2
+printf 'garbage' >"$T/rdG/state.claude"
+ok "[reader] a garbage state.claude counts as 0" test "$(rd_read rdG --as claude)" = "g1,g2"
+ok "[reader] and is repaired" test "$(cat "$T/rdG/state.claude")" = "2"
+printf '99999' >"$T/rdG/state.claude"
+ok "[reader] an oversized state.claude counts as 0" test "$(rd_read rdG --as claude)" = "g1,g2"
+ok "[reader] and is repaired too" test "$(cat "$T/rdG/state.claude")" = "2"
+rm -f "$T/rdG/state.claude"
+for rd_k in fifo symlink; do
+  case "$rd_k" in
+    fifo) mkfifo "$T/rdG/state.claude" ;;
+    symlink) printf 3 >"$T/rdG.target"; ln -s "$T/rdG.target" "$T/rdG/state.claude" ;;
+  esac
+  for rd_c in "recv --as claude" "wait --as claude --timeout 2"; do
+    # shellcheck disable=SC2086
+    run_bounded 10 "$T/rd.k.out" tx rdG $rd_c; rd_rc=$?
+    ok "[reader] $rd_c with a $rd_k as state.claude exits 1 without hanging" test "$rd_rc" = "1"
+    ok "[reader] $rd_c with a $rd_k is one cannot-use line" test "$(grep -c '' "$T/rd.k.out")" = "1"
+    ok "[reader] $rd_c with a $rd_k names state.claude" grep -q "^telex: cannot use $T/rdG/state.claude: " "$T/rd.k.out"
+  done
+  rm -f "$T/rdG/state.claude"
+done
+
+# watch
+fresh_machine rdW >/dev/null; fresh_machine rdWP >/dev/null
+tx rdW init --peer user@host --name rdw >/dev/null 2>&1
+FAKE_SSH_MODE=down FAKE_PEER_HOME="$T/rdWP" tx rdW send "queued" >/dev/null 2>&1
+rd_in rdW w1 claude; rd_in rdW w2 codex; rd_in rdW w3
+rd_out="$(FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/rdWP" tx rdW watch --as claude 2>&1)"
+ok "[reader] watch --as claude flushes the outbox" test "$(outbox_lines rdW)" = "0"
+ok "[reader] watch --as claude shows claude's mail" grep -q 'body w1' <<<"$rd_out"
+ok "[reader] watch --as claude shows unaddressed mail" grep -q 'body w3' <<<"$rd_out"
+fails "[reader] watch --as claude does not show codex's mail" grep -q 'body w2' <<<"$rd_out"
+ok "[reader] watch leaves codex's mail unread for codex" test "$(rd_read rdW --as codex)" = "w2,w3"
+fails "[reader] watch still rejects another argument" tx rdW watch extra
+fails "[reader] watch rejects --as together with an argument" tx rdW watch --as claude extra
+
+# human output
+fresh_machine rdH >/dev/null
+tx rdH init --peer user@host --name rdh >/dev/null 2>&1
+rd_in rdH h1 codex message claude; rd_in rdH h2
+rd_out="$(tx rdH recv --as codex 2>&1)"
+ok "[reader] the header of an addressed message shows /agent and to" grep -qxF '── from @peer/claude to codex at t ──' <<<"$rd_out"
+ok "[reader] the header of a plain message is unchanged" grep -qxF '── from @peer at t ──' <<<"$rd_out"
+
+# patches
+fresh_machine rdP >/dev/null
+tx rdP init --peer user@host --name rdp >/dev/null 2>&1
+rd_in rdP pc claude patch; rd_in rdP px codex patch
+tx rdP recv --as claude --save-patches "$T/rdP.patches" >/dev/null 2>&1
+ok "[reader] --save-patches with --as claude saves claude's patch" test -f "$T/rdP.patches/pc.patch"
+ok "[reader] and not codex's" test ! -e "$T/rdP.patches/px.patch"
+
+# environment default
+fresh_machine rdE >/dev/null
+tx rdE init --peer user@host --name rde >/dev/null 2>&1
+rd_in rdE e1 claude; rd_in rdE e2 codex; rd_in rdE e3
+ok "[reader] TELEX_AGENT=claude recv behaves as --as claude" test "$(TELEX_AGENT=claude rd_read rdE)" = "e1,e3"
+ok "[reader] and used state.claude, not state" test "$(cat "$T/rdE/state.claude")" = "3" -a ! -s "$T/rdE/state"
+ok "[reader] --as overrides TELEX_AGENT" test "$(TELEX_AGENT=claude rd_read rdE --as codex)" = "e2,e3"
+
+rd_help="$(tx rdE help 2>&1)"
+ok "[reader] help lists --as for recv" grep -q 'telex recv .*--as NAME' <<<"$rd_help"
+ok "[reader] help lists --as for wait" grep -q 'telex wait .*--as NAME' <<<"$rd_help"
+ok "[reader] help lists --as for watch" grep -q 'telex watch .*--as NAME' <<<"$rd_help"
+}
+
+part_p34() {
+# ---- compact with several cursors: cut at the smallest reader cursor
+# cm_seed MACHINE: ten messages m1..m10 on an initialised machine; to: claude (odd), codex (even), none for m5 and m10
+cm_seed() {
+  fresh_machine "$1" >/dev/null
+  tx "$1" init --peer user@host --name "$1" >/dev/null 2>&1
+  rm -f "$T/$1/state"
+  ruby -Eutf-8 -rjson -e 'to = { 1 => "claude", 2 => "codex", 3 => "claude", 4 => "codex", 6 => "codex", 7 => "claude", 8 => "codex", 9 => "claude" }
+    File.write(ARGV[0], (1..10).map { |i| h = { "id" => "m#{i}", "from" => "x", "at" => "t", "received_at" => "t", "type" => "message", "body" => "body m#{i}" }
+      h["to"] = to[i] if to[i]
+      JSON.generate(h) + "\n" }.join)' "$T/$1/inbox.jsonl"
+}
+# cm_ids FILE: the ids in a --json output, comma-joined
+cm_ids() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }.join(",")' "$1"; }
+# cm_read MACHINE ARGS...: recv --json with ARGS as comma-joined ids
+cm_read() { local m="$1"; shift; tx "$m" recv --json "$@" >"$T/cm.read" 2>/dev/null; cm_ids "$T/cm.read"; }
+cm_state() { cat "$T/$1/state${2:-}" 2>/dev/null; }
+
+# two named cursors, no legacy state
+cm_seed cmA
+printf 8 >"$T/cmA/state.claude"; printf 3 >"$T/cmA/state.codex"
+cm_out="$(tx cmA compact --keep 0 2>&1)"
+ok "[compact] cuts at the smallest cursor: removed 3, kept 0" test "$(head -n1 <<<"$cm_out")" = "telex compact: removed 3, kept 0"
+ok "[compact] names the holder: reader codex" test "$(sed -n 2p <<<"$cm_out")" = "telex compact: held back by reader codex (cursor 3 of 10 messages)"
+ok "[compact] output is exactly two lines" test "$(grep -c '' <<<"$cm_out")" = "2"
+ok "[compact] state.claude moved to 5" test "$(cm_state cmA .claude)" = "5"
+ok "[compact] state.codex moved to 0" test "$(cm_state cmA .codex)" = "0"
+ok "[compact] no legacy state file was created" test ! -e "$T/cmA/state"
+ok "[compact] seven lines remain" test "$(inbox_ids cmA)" = "m4,m5,m6,m7,m8,m9,m10"
+ok "[compact] codex then reads exactly its unread messages" test "$(cm_read cmA --as codex)" = "m4,m5,m6,m8,m10"
+ok "[compact] claude then reads exactly its unread messages" test "$(cm_read cmA --as claude)" = "m9,m10"
+ok "[compact] nothing is left for either reader" test "$(cm_read cmA --as codex)" = "" -a "$(cm_read cmA --as claude)" = ""
+
+# a legacy cursor holds back the lot
+cm_seed cmB
+printf 8 >"$T/cmB/state.claude"; printf 3 >"$T/cmB/state.codex"; printf 2 >"$T/cmB/state"
+cm_out="$(tx cmB compact --keep 0 2>&1)"
+ok "[compact] legacy state at 2: removed 2" test "$(head -n1 <<<"$cm_out")" = "telex compact: removed 2, kept 0"
+ok "[compact] second line names the unnamed reader" test "$(sed -n 2p <<<"$cm_out")" = "telex compact: held back by the unnamed reader (state) (cursor 2 of 10 messages)"
+ok "[compact] all three cursors shift by 2" test "$(cm_state cmB)" = "0" -a "$(cm_state cmB .claude)" = "6" -a "$(cm_state cmB .codex)" = "1"
+ok "[compact] the legacy reader still sees m3..m10" test "$(cm_read cmB)" = "m3,m4,m5,m6,m7,m8,m9,m10"
+ok "[compact] codex still sees m4..m10 for it" test "$(cm_read cmB --as codex)" = "m4,m5,m6,m8,m10"
+
+# ties
+cm_seed cmC
+printf 4 >"$T/cmC/state.codex"; printf 4 >"$T/cmC/state"; printf 9 >"$T/cmC/state.claude"
+ok "[compact] unnamed beats named on a tie" test "$(tx cmC compact --keep 0 2>&1 | sed -n 2p)" = "telex compact: held back by the unnamed reader (state) (cursor 4 of 10 messages)"
+cm_seed cmD
+printf 4 >"$T/cmD/state.codex"; printf 4 >"$T/cmD/state.claude"; printf 9 >"$T/cmD/state.zed"
+ok "[compact] alphabetically first named reader on a tie" test "$(tx cmD compact --keep 0 2>&1 | sed -n 2p)" = "telex compact: held back by reader claude (cursor 4 of 10 messages)"
+cm_seed cmE
+printf 5 >"$T/cmE/state.codex"; printf 5 >"$T/cmE/state.claude"
+ok "[compact] equal cursors: one line only" test "$(tx cmE compact --keep 0 2>&1)" = "telex compact: removed 5, kept 0"
+cm_seed cmF
+printf 6 >"$T/cmF/state.codex"
+ok "[compact] a single cursor: one line only" test "$(tx cmF compact --keep 0 2>&1)" = "telex compact: removed 6, kept 0"
+ok "[compact] and the single named cursor moved, not state" test "$(cm_state cmF .codex)" = "0" -a ! -e "$T/cmF/state"
+
+# --keep with two cursors
+cm_seed cmG
+printf 8 >"$T/cmG/state.claude"; printf 6 >"$T/cmG/state.codex"
+ok "[compact] --keep 2 with cursors 8 and 6: removed 4, kept 2" test "$(tx cmG compact --keep 2 2>&1 | head -n1)" = "telex compact: removed 4, kept 2"
+ok "[compact] cursors become 4 and 2" test "$(cm_state cmG .claude)" = "4" -a "$(cm_state cmG .codex)" = "2"
+ok "[compact] six lines remain" test "$(inbox_ids cmG)" = "m5,m6,m7,m8,m9,m10"
+
+# garbage and oversized cursors count as 0
+cm_seed cmH
+printf 8 >"$T/cmH/state.claude"; printf 'garbage' >"$T/cmH/state.codex"
+cm_out="$(tx cmH compact --keep 0 2>&1)"
+ok "[compact] a garbage cursor counts as 0: nothing removed" test "$(head -n1 <<<"$cm_out")" = "telex compact: removed 0, kept 0"
+ok "[compact] and it is named as the holder" test "$(sed -n 2p <<<"$cm_out")" = "telex compact: held back by reader codex (cursor 0 of 10 messages)"
+ok "[compact] no cursor moved forward" test "$(cm_state cmH .claude)" = "8" -a "$(cm_state cmH .codex)" = "0"
+ok "[compact] inbox untouched" test "$(inbox_lines cmH)" = "10"
+cm_seed cmI
+printf 8 >"$T/cmI/state.claude"; printf 99 >"$T/cmI/state.codex"
+ok "[compact] an oversized cursor counts as 0 too" test "$(tx cmI compact --keep 0 2>&1 | head -n1)" = "telex compact: removed 0, kept 0"
+ok "[compact] and claude's cursor is unchanged" test "$(cm_state cmI .claude)" = "8"
+
+# files that are not cursors are ignored
+cm_seed cmJ
+printf 8 >"$T/cmJ/state.claude"; printf 1234 >"$T/cmJ/state.lock"; printf 0 >"$T/cmJ/state.claude.123.tmp"; printf 0 >"$T/cmJ/state.Bad"; printf 0 >"$T/cmJ/state.has space"
+cm_out="$(tx cmJ compact --keep 0 2>&1)"
+ok "[compact] state.lock, *.tmp and bad names are ignored" test "$cm_out" = "telex compact: removed 8, kept 0"
+ok "[compact] state.lock was not rewritten" test "$(cat "$T/cmJ/state.lock")" = "1234"
+ok "[compact] the stray tmp file was not rewritten" test "$(cat "$T/cmJ/state.claude.123.tmp")" = "0"
+ok "[compact] state.claude moved to 0" test "$(cm_state cmJ .claude)" = "0"
+
+# no state files at all: as before
+cm_seed cmK
+cm_out="$(tx cmK compact --keep 4 2>&1)"
+ok "[compact] no state files: output as before" test "$cm_out" = "telex compact: removed 0, kept 0"
+ok "[compact] and the legacy state is written as 0" test "$(cm_state cmK)" = "0"
+ok "[compact] and no named cursor was invented" test "$(ls "$T/cmK" | grep -c '^state\.')" = "1"
+
+# a state file that is not a regular file
+cm_seed cmL
+printf 8 >"$T/cmL/state.claude"; ln -s state.claude "$T/cmL/state.codex"
+cm_err="$(tx cmL compact --keep 0 2>&1 >/dev/null)"; cm_rc=$?
+ok "[compact] a symlinked cursor exits 1" test "$cm_rc" = "1"
+ok "[compact] and says cannot use <path> in one line" test "$(grep -c '' <<<"$cm_err")" = "1" -a "$(grep -c "^telex: cannot use $T/cmL/state.codex: " <<<"$cm_err")" = "1"
+ok "[compact] the inbox is unchanged" test "$(inbox_lines cmL)" = "10"
+ok "[compact] and state.claude too" test "$(cm_state cmL .claude)" = "8"
+cm_seed cmM
+printf 8 >"$T/cmM/state.claude"; mkfifo "$T/cmM/state.codex"
+cm_err="$(tx cmM compact --keep 0 2>&1 >/dev/null </dev/null)"; cm_rc=$?
+ok "[compact] a FIFO cursor exits 1 without blocking" test "$cm_rc" = "1" -a "$(grep -c "^telex: cannot use $T/cmM/state.codex: " <<<"$cm_err")" = "1"
+ok "[compact] the inbox is unchanged (FIFO)" test "$(inbox_lines cmM)" = "10"
+
+# a torn tail survives with several cursors
+cm_seed cmN
+printf 6 >"$T/cmN/state.claude"; printf 4 >"$T/cmN/state.codex"
+printf '%s' '{"id":"torn","bod' >>"$T/cmN/inbox.jsonl"
+cm_out="$(tx cmN compact --keep 0 2>&1)"
+ok "[compact] torn tail: M counts complete lines only" test "$(sed -n 2p <<<"$cm_out")" = "telex compact: held back by reader codex (cursor 4 of 10 messages)"
+ok "[compact] the torn tail is kept" test "$(tail -c 17 "$T/cmN/inbox.jsonl")" = '{"id":"torn","bod'
+ok "[compact] no temp file left" test -z "$(ls "$T/cmN" | grep '\.tmp$')"
+
+# the inbox rename fails after the cursors were written: no reader misses an unread message
+cm_rename_fail() {
+  TELEX_HOME="$1" TELEX_BIN="$ROOT/bin/telex" ruby -Eutf-8 -e '
+    class << File
+      alias_method :__rename, :rename
+      def rename(from, to); raise Errno::EIO, to if to.to_s.end_with?("/inbox.jsonl"); __rename(from, to); end
+    end
+    ARGV.replace(%w[compact --keep 0])
+    load ENV["TELEX_BIN"]'
+}
+cm_seed cmO
+printf 8 >"$T/cmO/state.claude"; printf 3 >"$T/cmO/state.codex"
+cm_err="$(cm_rename_fail "$T/cmO" 2>&1 >/dev/null)"; cm_rc=$?
+ok "[compact] a failing inbox rename exits 1 with one telex: line" test "$cm_rc" = "1" -a "$(grep -c '' <<<"$cm_err")" = "1" -a "$(grep -c '^telex: ' <<<"$cm_err")" = "1"
+ok "[compact] the inbox is unchanged after the failed rename" test "$(inbox_lines cmO)" = "10"
+ok "[compact] cursors were written first" test "$(cm_state cmO .claude)" = "5" -a "$(cm_state cmO .codex)" = "0"
+cm_cl="$(cm_read cmO --as claude)"; cm_cx="$(cm_read cmO --as codex)"
+ok "[compact] claude still sees its unread m9 and m10" grep -q 'm9,m10$' <<<"$cm_cl"
+ok "[compact] claude may only repeat read ones (m7, m9... after cursor 5)" test "$cm_cl" = "m7,m9,m10"
+ok "[compact] codex sees everything for it from the start" test "$cm_cx" = "m2,m4,m5,m6,m8,m10"
+ok "[compact] no temp file left after the failed rename" test -z "$(ls "$T/cmO" | grep '\.tmp$')"
+
+# many ingests racing repeated compactions while two readers poll
+fresh_machine cmR >/dev/null
+tx cmR init --peer user@host --name cmr >/dev/null 2>&1
+tx cmR recv --as one >/dev/null 2>&1; tx cmR recv --as two >/dev/null 2>&1
+: >"$T/cmR.one"; : >"$T/cmR.two"
+cm_pids=()
+for w in 1 2 3 4; do
+  # the last ingest of every writer waits for the marker the compaction loop writes after
+  # its second round (60 s deadline, only for a loop that never gets there), so at least
+  # two rounds always run while the writers are still live
+  ( for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      if [ "$i" = 12 ]; then
+        cm_w=0; while [ ! -e "$T/cmR.round2" ] && [ "$cm_w" -lt 600 ]; do sleep 0.1; cm_w=$((cm_w + 1)); done
+        [ -e "$T/cmR.round2" ] && : >"$T/cmR.after.$w"
+      fi
+      printf '{"id":"w%s-%s","body":"x"}' "$w" "$i" | tx cmR ingest >/dev/null 2>&1
+    done ) &
+  cm_pids+=($!)
+done
+cm_alive() { local wp; for wp in "${cm_pids[@]}"; do kill -0 "$wp" 2>/dev/null && return 0; done; return 1; }
+cm_rounds=0
+while cm_alive && [ "$cm_rounds" -lt 400 ]; do
+  tx cmR recv --json --as one >>"$T/cmR.one" 2>/dev/null
+  tx cmR compact --keep 0 >/dev/null 2>&1
+  tx cmR recv --json --as two >>"$T/cmR.two" 2>/dev/null
+  tx cmR compact --keep 0 >/dev/null 2>&1
+  cm_rounds=$((cm_rounds + 1))
+  [ "$cm_rounds" -eq 2 ] && : >"$T/cmR.round2"
+done
+wait
+tx cmR recv --json --as one >>"$T/cmR.one" 2>/dev/null
+tx cmR recv --json --as two >>"$T/cmR.two" 2>/dev/null
+ok "[compact] compact ran while ingests were in flight" test "$cm_rounds" -ge 2
+ok "[compact] the compaction loop wrote its marker after round 2" test -e "$T/cmR.round2"
+ok "[compact] every writer's last ingest came after that marker" test "$(ls "$T"/cmR.after.* 2>/dev/null | wc -l | tr -d ' ')" = "4"
+for cm_who in one two; do
+  cm_missing="$(ruby -Eutf-8 -rjson -e 'want = (1..4).flat_map { |w| (1..12).map { |i| "w#{w}-#{i}" } }
+    have = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }
+    puts((want - have).size)' "$T/cmR.$cm_who")"
+  ok "[compact] reader $cm_who was shown every id" test "$cm_missing" = "0"
+  ok "[compact] reader $cm_who was shown no id twice" test "$(ruby -Eutf-8 -rjson -e 'ids = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }; puts ids.size - ids.uniq.size' "$T/cmR.$cm_who")" = "0"
+done
+
+# help text
+cm_help="$(tx cmA help 2>&1 | sed -n '/^  telex compact/,/^  telex watch/p')"
+ok "[compact] usage says the smallest cursor decides" grep -qi 'smallest' <<<"$cm_help"
+}
+
+part_p35() {
+# ---- send --local: deliver to this machine's own inbox, no ssh, no outbox
+fresh_machine lcA >/dev/null
+tx lcA init --peer user@host --name lca >/dev/null 2>&1
+lc_send() { FAKE_SSH_MODE=missing FAKE_SSH_LOG="$T/lc.log" tx lcA send "$@"; }
+: >"$T/lc.log"; rm -f "$T/lc.log"
+lc_out="$(printf 'hello codex' | lc_send --local --to-agent codex --as claude - 2>"$T/lc.err")"; lc_rc=$?
+lc_id="$(sed -n 's/^delivered locally (message) \[\(.*\)\]$/\1/p' <<<"$lc_out")"
+ok "[local] send --local exits 0" test "$lc_rc" = "0"
+ok "[local] prints exactly delivered locally (message) [id]" test -n "$lc_id" -a "$(grep -c '' <<<"$lc_out")" = "1"
+ok "[local] nothing on stderr" test ! -s "$T/lc.err"
+ok "[local] the inbox gained exactly one line" test "$(inbox_lines lcA)" = "1"
+lc_line="$(ruby -Eutf-8 -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); puts [h["id"], h["to"], h["agent"], h["from"], h["type"], h["body"], h["received_at"].to_s.empty? ? "norecv" : "recv"].join("|")' "$T/lcA/inbox.jsonl")"
+ok "[local] envelope: id, to codex, agent claude, from lca, type, body, received_at" test "$lc_line" = "$lc_id|codex|claude|lca|message|hello codex|recv"
+ok "[local] the fake ssh was never run" test ! -s "$T/lc.log"
+ok "[local] no outbox was written" test "$(outbox_lines lcA)" = "0"
+ok "[local] no flush or outbox lock file was created" test ! -e "$T/lcA/flush.lock" -a ! -e "$T/lcA/outbox.lock"
+ok "[local] recv --as codex shows it" test "$(tx lcA recv --json --as codex 2>/dev/null | ruby -Eutf-8 -rjson -e 'puts $stdin.each_line.map { |l| JSON.parse(l)["id"] }.join(",")')" = "$lc_id"
+ok "[local] recv --as claude does not" test -z "$(tx lcA recv --json --as claude 2>/dev/null)"
+
+# argument text and the other body sources
+lc_out="$(lc_send --local --to-agent codex "arg text" 2>&1)"
+ok "[local] argument text works" test "${lc_out#delivered locally (message) [}" != "$lc_out" -a "$(inbox_lines lcA)" = "2"
+lc_send --local --type prompt --to-agent codex "a prompt" >"$T/lc.o" 2>&1
+ok "[local] --type prompt prints and stores type prompt" grep -q '^delivered locally (prompt) \[' "$T/lc.o"
+ok "[local] stored type is prompt" test "$(ruby -Eutf-8 -rjson -e 'puts JSON.parse(File.readlines(ARGV[0]).last)["type"]' "$T/lcA/inbox.jsonl")" = "prompt"
+printf -- '--- a\n+++ b\n' >"$T/lc.patch"
+lc_send --local --patch "$T/lc.patch" --to-agent codex >"$T/lc.o" 2>&1
+ok "[local] --patch prints and stores type patch" grep -q '^delivered locally (patch) \[' "$T/lc.o"
+ok "[local] stored patch type and body" test "$(ruby -Eutf-8 -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); puts [h["type"], h["body"]].join("|")' "$T/lcA/inbox.jsonl")" = "patch|$(cat "$T/lc.patch")"
+lc_repo="$T/lcrepo"; mkdir -p "$lc_repo"
+( cd "$lc_repo" && git init -q . && printf 'one\n' >f && git add f && git -c user.name=t -c user.email=t@t commit -qm i && printf 'two\n' >f \
+  && FAKE_SSH_MODE=missing FAKE_SSH_LOG="$T/lc.log" TELEX_HOME="$T/lcA" TELEX_SSH="$ROOT/test/fake_ssh" "$ROOT/bin/telex" send --local --diff --to-agent codex >"$T/lc.o" 2>&1 )
+ok "[local] --diff prints delivered locally (patch)" grep -q '^delivered locally (patch) \[' "$T/lc.o"
+ok "[local] five inbox lines now" test "$(inbox_lines lcA)" = "5"
+ok "[local] ssh still never ran" test ! -s "$T/lc.log"
+
+# argument errors write nothing
+lc_before="$(inbox_lines lcA)"
+lc_err="$(lc_send --local "no agent" 2>&1 >/dev/null)"; lc_rc=$?
+ok "[local] without --to-agent exits 1 with the message" test "$lc_rc" = "1" -a "$lc_err" = "telex: --local needs --to-agent NAME"
+lc_err="$(lc_send --local --to user@host --to-agent codex "x" 2>&1 >/dev/null)"; lc_rc=$?
+ok "[local] with --to exits 1 with the message" test "$lc_rc" = "1" -a "$lc_err" = "telex: --local cannot be combined with --to"
+lc_err="$(lc_send --local --to user@host "x" 2>&1 >/dev/null)"
+ok "[local] --local --to without --to-agent reports --to first" test "$lc_err" = "telex: --local cannot be combined with --to"
+lc_err="$(lc_send --local --to-agent codex 2>&1 </dev/null >/dev/null)"
+ok "[local] an empty body is refused" test -n "$lc_err"
+ok "[local] argument errors wrote nothing" test "$(inbox_lines lcA)" = "$lc_before" -a ! -s "$T/lc.log"
+fresh_machine lcN >/dev/null
+lc_err="$(FAKE_SSH_LOG="$T/lc.log" tx lcN send --local --to-agent codex hi 2>&1 >/dev/null)"; lc_rc=$?
+ok "[local] an uninitialised home gives the usual error and writes nothing" test "$lc_rc" = "1" -a -n "$lc_err" -a ! -e "$T/lcN/inbox.jsonl"
+
+# size and encoding limits
+ruby -e 'print "x" * 8_400_000' >"$T/lc.big"
+lc_err="$(lc_send --local --to-agent codex - <"$T/lc.big" 2>&1 >/dev/null)"; lc_rc=$?
+ok "[local] an over-limit body is refused, naming the limit" test "$lc_rc" = "1" -a -n "$(grep '8388608' <<<"$lc_err")"
+printf '\377\376 bad\n' >"$T/lc.bad"
+lc_err="$(lc_send --local --to-agent codex - <"$T/lc.bad" 2>&1 >/dev/null)"; lc_rc=$?
+ok "[local] invalid UTF-8 is refused as for a normal send" test "$lc_rc" = "1" -a "$lc_err" = "telex: message is not valid UTF-8 — telex carries text only"
+ok "[local] refused bodies wrote nothing" test "$(inbox_lines lcA)" = "$lc_before"
+
+# a queued outbox is neither flushed nor extended
+fresh_machine lcQ >/dev/null
+tx lcQ init --peer user@host --name lcq >/dev/null 2>&1
+FAKE_SSH_MODE=down tx lcQ send "queued-first" >/dev/null 2>&1
+lc_ob="$(cat "$T/lcQ/outbox.jsonl")"
+rm -f "$T/lcq.log"
+lc_err="$(FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/lcA" FAKE_SSH_LOG="$T/lcq.log" tx lcQ send --local --to-agent codex "local-one" 2>&1 >"$T/lcq.o")"
+ok "[local] with a queued message: no warning on stderr" test -z "$lc_err"
+ok "[local] with a queued message: delivered locally" grep -q '^delivered locally (message) \[' "$T/lcq.o"
+ok "[local] outbox is byte-identical" test "$(cat "$T/lcQ/outbox.jsonl")" = "$lc_ob"
+ok "[local] ssh never ran with a queued outbox" test ! -s "$T/lcq.log"
+ok "[local] the local message is in this inbox, the queued one is not" test "$(inbox_lines lcQ)" = "1" -a "$(body_count lcQ inbox local-one)" = "1"
+
+# concurrency: twenty local sends racing ingests
+fresh_machine lcR >/dev/null
+tx lcR init --peer user@host --name lcr >/dev/null 2>&1
+lc_pids=()
+for i in $(seq 1 20); do
+  ( tx lcR send --local --to-agent codex "local-$i" >/dev/null 2>&1 ) &
+  lc_pids+=($!)
+  ( printf '{"id":"ing-%s","body":"ingest-%s"}' "$i" "$i" | tx lcR ingest >/dev/null 2>&1 ) &
+  lc_pids+=($!)
+done
+wait
+lc_chk="$(ruby -Eutf-8 -rjson -e 'ids = []; bad = 0
+  File.readlines(ARGV[0]).each { |l| begin; ids << JSON.parse(l)["id"]; rescue; bad += 1; end }
+  locals = File.readlines(ARGV[0]).count { |l| (JSON.parse(l)["body"] =~ /\Alocal-/ rescue nil) }
+  puts [ids.size, ids.uniq.size, bad, locals, ids.count { |i| i.start_with?("ing-") }].join(",")' "$T/lcR/inbox.jsonl")"
+ok "[local] 40 whole lines, every id once, 20 local, 20 ingested" test "$lc_chk" = "40,40,0,20,20"
+
+# help
+lc_help="$(tx lcA help 2>&1)"
+ok "[local] help lists --local" grep -q -- '--local' <<<"$lc_help"
+}
+
+part_p36() {
+# ---- agent addressing: the hook, both skills, the Codex watcher and the docs
+# hn_in MACHINE ID [TO] [AGENT]: ingest an envelope with body "body ID"
+hn_in() {
+  ruby -Eutf-8 -rjson -e 'h = { "id" => ARGV[0], "from" => "peer", "at" => "t", "type" => "message", "body" => "body #{ARGV[0]}" }
+    h["to"] = ARGV[1] unless ARGV[1].to_s.empty?
+    h["agent"] = ARGV[2] unless ARGV[2].to_s.empty?
+    File.write(ARGV[3], JSON.generate(h))' "$2" "${3:-}" "${4:-}" "$T/$2.json"
+  ingest_in "$1" "$T/$2.json" >/dev/null 2>&1
+}
+# hn_hook MACHINE [ENV=VALUE]...: run the hook for MACHINE, print its additionalContext
+hn_hook() {
+  local m="$1"; shift
+  echo '{}' | env TELEX_HOOK_TIMEOUT=30 TELEX_HOME="$T/$m" PATH="$ROOT/bin:$PATH" "$@" python3 "$ROOT/bin/telex_hook.py" |
+    python3 -c 'import json,sys
+d = sys.stdin.read()
+print(json.loads(d)["hookSpecificOutput"]["additionalContext"] if d.strip() else "")'
+}
+hn_seed() {
+  fresh_machine "$1" >/dev/null
+  tx "$1" init --peer user@host --name "$1" >/dev/null 2>&1
+  hn_in "$1" u1; hn_in "$1" c1 claude codex; hn_in "$1" x1 codex claude
+}
+
+hn_seed hnA
+hn_ctx="$(hn_hook hnA)"
+ok "[integration] hook shows unaddressed mail" grep -q 'body u1' <<<"$hn_ctx"
+ok "[integration] hook shows mail addressed to claude" grep -q 'body c1' <<<"$hn_ctx"
+fails "[integration] hook does not show mail addressed to codex" grep -q 'body x1' <<<"$hn_ctx"
+ok "[integration] hook counts only what it shows" grep -q 'You have 2 new telex message' <<<"$hn_ctx"
+ok "[integration] hook line names the sender's agent and the addressee" grep -q 'from peer/codex to claude' <<<"$hn_ctx"
+ok "[integration] hook line for unaddressed mail has neither" grep -qE 'from peer at t: body u1' <<<"$hn_ctx"
+ok "[integration] hook left codex's mail for codex" test "$(tx hnA recv --json --as codex 2>/dev/null | grep -c .)" = "2"
+ok "[integration] hook created state.claude" test -f "$T/hnA/state.claude"
+ok "[integration] hook left the legacy state alone" test ! -s "$T/hnA/state"
+test -z "$(hn_hook hnA)"; ok "[integration] hook shows nothing the second time" test $? -eq 0
+
+# the hook always reads as claude: an inherited TELEX_AGENT changes nothing, and an
+# invalid one (which makes plain telex commands die) does not make the hook fail
+hn_seed hnB
+hn_ctx="$(hn_hook hnB TELEX_AGENT=codex)"
+ok "[integration] TELEX_AGENT=codex: hook still reads as claude" grep -q 'body c1' <<<"$hn_ctx"
+fails "[integration] TELEX_AGENT=codex: hook does not show codex's mail" grep -q 'body x1' <<<"$hn_ctx"
+ok "[integration] TELEX_AGENT=codex: hook created state.claude" test -f "$T/hnB/state.claude"
+fails "[integration] TELEX_AGENT=codex: hook did not create state.codex" test -f "$T/hnB/state.codex"
+ok "[integration] TELEX_AGENT=codex: codex's mail is still unread for codex" test "$(tx hnB recv --json --as codex 2>/dev/null | grep -c .)" = "2"
+
+hn_seed hnC
+hn_ctx="$(hn_hook hnC 'TELEX_AGENT=Bad!')"
+ok "[integration] TELEX_AGENT='Bad!': hook reads as claude" grep -q 'body c1' <<<"$hn_ctx"
+ok "[integration] TELEX_AGENT='Bad!': hook created state.claude" test -f "$T/hnC/state.claude"
+ok "[integration] TELEX_AGENT='Bad!': hook does not report a failure" grep -q 'You have 2 new telex message' <<<"$hn_ctx"
+hn_seed hnD
+hn_ctx="$(hn_hook hnD TELEX_AGENT=lock)"
+ok "[integration] TELEX_AGENT=lock: hook reads as claude" grep -q 'body c1' <<<"$hn_ctx"
+ok "[integration] TELEX_AGENT=lock: hook created state.claude" test -f "$T/hnD/state.claude"
+
+# a patch: the hook points at the reader-neutral way to save it
+fresh_machine hnE >/dev/null
+tx hnE init --peer user@host --name hne >/dev/null 2>&1
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "pt1", "from" => "peer", "at" => "t", "type" => "patch", "to" => "claude", "body" => "diff --git a/x b/x\n+l\n"))' "$T/pt1.json"
+ingest_in hnE "$T/pt1.json" >/dev/null 2>&1
+hn_ctx="$(hn_hook hnE)"
+hn_flat="$(tr -s ' \n' ' ' <<<"$hn_ctx")"
+ok "[integration] hook tells the agent to save patches with recv --all --save-patches" grep -qF 'telex recv --all --save-patches' <<<"$hn_flat"
+fails "[integration] hook no longer points at the unnamed recv --save-patches" grep -qF 'telex recv --save-patches' <<<"$hn_flat"
+ok "[integration] hook says to apply only patches for claude or for nobody" grep -qF 'only patches whose `to` is `claude` or absent' <<<"$hn_flat"
+# and that command saves the patch without creating or moving any cursor
+mkdir -p "$T/hnE.out"
+ls "$T/hnE" | sort >"$T/hnE.before"; hn_state_before="$(cat "$T/hnE/state" 2>/dev/null)"
+tx hnE recv --all --save-patches "$T/hnE.out" >/dev/null 2>&1; hn_rc=$?
+ok "[integration] recv --all --save-patches exits 0" test "$hn_rc" = "0"
+ok "[integration] and saves the patch by message id" test -s "$T/hnE.out/pt1.patch"
+ok "[integration] and creates no file in the telex home" test "$(ls "$T/hnE" | sort)" = "$(cat "$T/hnE.before")"
+ok "[integration] and leaves the legacy cursor alone" test "$(cat "$T/hnE/state" 2>/dev/null)" = "$hn_state_before"
+tx hnE recv --all --save-patches "$T/hnE.out" >/dev/null 2>&1
+ok "[integration] and is safe to repeat" test "$(ls "$T/hnE.out" | wc -l | tr -d ' ')" = "1"
+
+# the watcher
+ok "[integration] telex-wake.rb waits as codex" grep -qF '"wait", "--json", "--as", "codex"' "$ROOT/codex-integration/telex-wake.rb"
+ok "[integration] telex-wake.rb passes ruby -c" ruby -c "$ROOT/codex-integration/telex-wake.rb"
+
+# the skills
+CSK="$ROOT/claude-integration/SKILL.md"; XSK="$ROOT/codex-integration/SKILL.md"
+ok "[integration] Claude skill runs wait as claude" grep -qF 'telex wait --json --as claude' "$CSK"
+ok "[integration] Claude skill runs recv as claude" grep -qF 'telex recv --json --as claude' "$CSK"
+for nw in "$CSK" "$ROOT/CLAUDE.md" "$ROOT/docs/claude-code.md" "$ROOT/docs/codex.md"; do
+  fails "[integration] $(basename "$nw") never gives an unnamed wait --json as the instruction" grep -qxF 'telex wait --json' <(grep -oE 'telex wait --json( --as [a-z0-9_-]+)?' "$nw")
+done
+ok "[integration] Codex skill runs recv as codex" grep -qF 'telex recv --json --as codex' "$XSK"
+ok "[integration] Codex skill says one reader per agent name" grep -qF 'one reader per agent name' "$XSK"
+fails "[integration] Codex skill no longer says one inbox reader at a time" grep -q 'one inbox reader at a time' "$XSK"
+for sk in "$CSK" "$XSK"; do
+  n="$(basename "$(dirname "$sk")")"
+  flat="$(tr -s ' \n' ' ' <"$sk")"
+  ok "[integration] $n skill has the --to-agent reply rule" grep -qF -- '--to-agent' <<<"$flat"
+  ok "[integration] $n skill: --local when the message came from this machine" grep -qF -- '--local' <<<"$flat"
+  ok "[integration] $n skill: the two machines need different names" grep -qF 'different names' <<<"$flat"
+  ok "[integration] $n skill: answer only mail for you or for nobody" grep -qF 'addressed to another agent' <<<"$flat"
+  ok "[integration] $n skill: send --local always needs --to-agent" grep -qF -- '`send --local` always needs `--to-agent`' <<<"$flat"
+  ok "[integration] $n skill: the reply rule covers a message with no agent" grep -qF 'no `agent`' <<<"$flat"
+  ok "[integration] $n skill: from equal to this machine's name came from this machine" grep -qF 'came from this machine: reply with `--local --to-agent' <<<"$flat"
+  ok "[integration] $n skill: a local message with no agent gets no telex reply" grep -qF 'do not reply over telex at all, tell the user instead' <<<"$flat"
+  ok "[integration] $n skill: otherwise it came from the peer, replied over ssh" grep -qF 'Otherwise it came from the peer: reply over ssh' <<<"$flat"
+  ok "[integration] $n skill: from the peer with no agent is replied to unaddressed" grep -qF 'unaddressed when it has none' <<<"$flat"
+  ok "[integration] $n skill: unaddressed mail is shown to every agent" grep -qF 'is shown to every agent on this machine' <<<"$flat"
+  ok "[integration] $n skill: prefer addressing your own messages" grep -qF 'prefer addressing your own messages with `--to-agent`' <<<"$flat"
+  fails "[integration] $n skill: no unconditional unaddressed reply for a message with no agent" grep -qF 'you cannot address a reply' <<<"$flat"
+  ok "[integration] $n skill: patches are saved with recv --all --save-patches" grep -qF 'telex recv --all --save-patches' <<<"$flat"
+  ok "[integration] $n skill: that command moves no cursor and is safe to repeat" grep -qF 'moves no cursor' <<<"$flat"
+  ok "[integration] $n skill: apply only patches for you or for nobody" grep -qF 'only patches whose `to` is' <<<"$flat"
+  fails "[integration] $n skill: no unnamed recv --save-patches" grep -qE 'telex recv --save-patches' <<<"$flat"
+done
+
+# the docs
+FS="$ROOT/docs/files-and-security.md"; flat_fs="$(tr -s ' \n' ' ' <"$FS")"
+ok "[integration] files table lists state.NAME" grep -q '^| `~/.telex/state.NAME`' "$FS"
+ok "[integration] security doc says addressing is not access control" grep -qF 'not access control' <<<"$flat_fs"
+ok "[integration] security doc says addressing is not a lock" grep -qF 'not a lock' <<<"$flat_fs"
+ok "[integration] security doc names the held back line" grep -qF 'held back by' <<<"$flat_fs"
+ok "[integration] security doc says not to delete the state file" grep -qF 'Do not delete the `state` file' <<<"$flat_fs"
+ok "[integration] security doc says a reader that never ran has no cursor" grep -qF 'has never run' <<<"$flat_fs"
+ok "[integration] security doc names the wait-start race" grep -qF 'first `wait`' <<<"$flat_fs"
+ok "[integration] usage doc documents TELEX_AGENT" grep -qF 'TELEX_AGENT' "$ROOT/docs/usage.md"
+ok "[integration] usage doc says lock is not an agent name" grep -qF '`lock`' "$ROOT/docs/usage.md"
+ok "[integration] delivery doc says older peers drop to and agent" grep -qF 'unaddressed' <(tr -s ' \n' ' ' <"$ROOT/docs/delivery.md")
+ok "[integration] delivery doc describes --local" grep -qF -- '--local' "$ROOT/docs/delivery.md"
+ok "[integration] Claude doc says the hook reads as claude" grep -qF 'recv --json --as' "$ROOT/docs/claude-code.md"
+ok "[integration] Codex doc says one watcher per agent name" grep -qF 'one reader per agent name' <(tr -s ' \n' ' ' <"$ROOT/docs/codex.md")
+ok "[integration] README command table lists --to-agent" grep -q '^| `telex send --to-agent' "$ROOT/README.md"
+ok "[integration] README command table lists --local" grep -q '^| `telex send --local' "$ROOT/README.md"
+ok "[integration] CLAUDE.md step 7 names the reader" grep -qF -- '--as claude' "$ROOT/CLAUDE.md"
+
+# the final-review fixes: hook reader, upgrade note, safe compact, limits, reserved names
+flatf() { tr -s ' \n' ' ' <"$1"; }
+f_cc="$(flatf "$ROOT/docs/claude-code.md")"; f_cx="$(flatf "$ROOT/docs/codex.md")"
+f_cl="$(flatf "$ROOT/CLAUDE.md")"; f_tr="$(flatf "$ROOT/docs/troubleshooting.md")"
+f_us="$(flatf "$ROOT/docs/usage.md")"; f_dl="$(flatf "$ROOT/docs/delivery.md")"
+ok "[integration] Claude doc says the hook always reads as claude" grep -qF 'always reads as `claude`' <<<"$f_cc"
+fails "[integration] Claude doc no longer says the hook follows TELEX_AGENT" grep -qF 'The name comes from the environment variable' <<<"$f_cc"
+ok "[integration] Claude doc says the hook ignores TELEX_AGENT" grep -qF 'ignores `TELEX_AGENT`' <<<"$f_cc"
+fails "[integration] CLAUDE.md no longer says the hook follows TELEX_AGENT" grep -qF 'takes another name from the `TELEX_AGENT`' <<<"$f_cl"
+ok "[integration] CLAUDE.md says the hook always reads as claude" grep -qF 'always reads as `claude`' <<<"$f_cl"
+ok "[integration] CLAUDE.md step 8 names the reader of wait" grep -qF 'keep `telex wait --json --as claude` running' <<<"$f_cl"
+ok "[integration] hook source passes --as claude and has no TELEX_AGENT reader" grep -qF '"--as", "claude"' "$ROOT/bin/telex_hook.py"
+fails "[integration] hook source no longer reads the reader name from TELEX_AGENT" grep -qF 'environ.get("TELEX_AGENT"' "$ROOT/bin/telex_hook.py"
+for upg in "CLAUDE.md claude" "docs/claude-code.md claude" "docs/codex.md codex"; do
+  set -- $upg; uf="$1"; ur="$2"; utext="$(flatf "$ROOT/$uf")"
+  ok "[integration] $uf upgrade note: each skill is a copy" grep -qF 'each skill is a copy' <<<"$utext"
+  ok "[integration] $uf upgrade note: re-copy SKILL.md after pulling" grep -qF 'After pulling an update, re-copy' <<<"$utext"
+  ok "[integration] $uf upgrade note: run $ur once before starting wait again" grep -qF "telex recv --as $ur" <<<"$utext"
+  ok "[integration] $uf upgrade note: an old copy shows every message twice" grep -qF 'shown twice' <<<"$utext"
+done
+ok "[integration] troubleshooting has the shows-twice entry" grep -qF 'Every message shows twice after updating' <<<"$f_tr"
+ok "[integration] troubleshooting entry says to re-copy the skills" grep -qF 'Re-copy both `SKILL.md` files' <<<"$f_tr"
+ok "[integration] security doc: compact precondition, every agent has read once" grep -qF 'every agent on this machine has read at least once' <<<"$flat_fs"
+ok "[integration] security doc: a plain recv moves where a never-read agent starts" grep -qF 'an agent that has never read will start from' <<<"$flat_fs"
+ok "[integration] security doc names the first-start window" grep -qF 'first-start window' <<<"$flat_fs"
+ok "[integration] security doc: the first-start window ends once state.NAME exists" grep -qF 'before NAME has its own `state.NAME`' <<<"$flat_fs"
+ok "[integration] security doc: wait pins the value state had when wait started" grep -qF 'the value `state` had when `wait` started' <<<"$flat_fs"
+fails "[integration] security doc no longer says wait pins the value at that moment" grep -qF 'holding the value `state` has at that moment' <<<"$flat_fs"
+ok "[integration] security doc reserves state.* names" grep -qF 'Every file named `state.NAME`' <<<"$flat_fs"
+ok "[integration] security doc warns about state.bak" grep -qF 'state.bak' <<<"$flat_fs"
+ok "[integration] usage doc: wait pins the value state had when wait started" grep -qF 'the value `state` had when `wait` started' <<<"$f_us"
+ok "[integration] usage doc: an invalid TELEX_AGENT exits 1" grep -qF 'invalid agent name: ... (TELEX_AGENT)' <<<"$f_us"
+ok "[integration] usage doc: an empty TELEX_AGENT is unset" grep -qF 'an empty value is the same as unset' <<<"$f_us"
+ok "[integration] troubleshooting: invalid TELEX_AGENT" grep -qF 'invalid agent name: ... (TELEX_AGENT)' <<<"$f_tr"
+ok "[integration] usage doc: save patches with recv --all --save-patches" grep -qF 'telex recv --all --save-patches' <<<"$f_us"
+ok "[integration] delivery doc: lock is not allowed and ingest drops it" grep -qF '`lock` is not allowed' <<<"$f_dl"
+ok "[integration] usage doc reply rule: a local message with no agent gets no reply" grep -qF 'do not reply over telex at all' <<<"$f_us"
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33 p34 p35 p36"
 # parts that take longest start first
 SLOW_FIRST="p21 p02 p24 p17 p22 p15 p19 p28 p29 p30 p25 p26 p27 p13 p10"
 
