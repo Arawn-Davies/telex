@@ -49,11 +49,13 @@
   and keeps its own cursor; the unnamed `recv` shows everything under another
   cursor. Check the `to` field in `telex recv --all --json`.
 - **Every message shows twice after updating**: the hook and the watcher run
-  from the clone, but each skill is a copy. Re-copy both `SKILL.md` files, stop
-  any running `telex wait` or Codex watcher, run `telex recv --as claude` (and
-  `telex recv --as codex` where Codex is used) once, then start `wait` or the
-  watcher again. An old skill copy still runs a plain `telex wait` with no `--as`,
-  which reads the old shared cursor while the hook reads `claude`'s. See
+  from the clone, but each skill is a copy, and a session that was open during
+  the update still has the old skill text. Stop every `telex wait`, the Codex
+  watcher and the agent sessions. Re-copy both `SKILL.md` files, run
+  `telex recv --as claude` (and `telex recv --as codex` where Codex is used)
+  once and pass on any mail it prints, then start new sessions and the watcher.
+  An old skill copy still runs a plain `telex wait` with no `--as`, which reads
+  the old shared cursor while the hook reads `claude`'s. See
   [Claude Code](claude-code.md#updating).
 - **`invalid agent name: ... (TELEX_AGENT)`**: the environment variable
   `TELEX_AGENT` holds something that is not a valid agent name, so `telex send`,

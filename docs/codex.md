@@ -79,15 +79,24 @@ one pass.
 ## Updating
 
 The watcher runs from the clone, but each skill is a copy, so `git pull` does
-not update it. After pulling an update, re-copy both `SKILL.md` files
-(`codex-integration/SKILL.md` to `~/.agents/skills/telex/SKILL.md`, and
-`claude-integration/SKILL.md` to `~/.claude/skills/telex/SKILL.md` where Claude
-Code is used). Then stop the running
-watcher and any `telex wait`, run each named reader once to give it its own
-position (`telex recv --as codex`, and `telex recv --as claude` where Claude
-Code is used), and only then start the watcher again. An old copy of the Claude
-skill still runs a plain `telex wait` with no `--as`, which reads the old shared
-cursor while the hook reads `claude`'s, so every message is shown twice. Running
-each reader once first also closes the first-start window described in
+not update it. Work in this order:
+
+1. Stop the running watcher, every `telex wait`, and the agent sessions that
+   use telex. The Claude Code hook changes the moment you pull; anything still
+   reading the old way would show each message a second time.
+2. Pull. After pulling an update, re-copy both `SKILL.md` files
+   (`codex-integration/SKILL.md` to `~/.agents/skills/telex/SKILL.md`, and
+   `claude-integration/SKILL.md` to `~/.claude/skills/telex/SKILL.md` where
+   Claude Code is used).
+3. Run each named reader once to give it its own position
+   (`telex recv --as codex`, and `telex recv --as claude` where Claude Code is
+   used). This prints any mail waiting for that agent and marks it read, so
+   pass on whatever it shows.
+4. Start new agent sessions and the watcher. A session that was already open
+   still has the old skill text.
+
+An old copy of the Claude skill still runs a plain `telex wait` with no `--as`,
+which reads the old shared cursor while the hook reads `claude`'s, so every
+message is shown twice. Step 3 also closes the first-start window described in
 [Files, locks and security](files-and-security.md). Update both machines
 together.

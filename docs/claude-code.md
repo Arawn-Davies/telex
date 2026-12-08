@@ -65,15 +65,24 @@ different names (`telex init --name`).
 ## Updating
 
 The hook and the watcher run from the clone, but each skill is a copy, so
-`git pull` does not update it. After pulling an update, re-copy both `SKILL.md`
-files (`claude-integration/SKILL.md` to `~/.claude/skills/telex/SKILL.md`, and
-`codex-integration/SKILL.md` to `~/.agents/skills/telex/SKILL.md` where Codex is
-used). Then stop any running `telex wait` or Codex watcher, run each named
-reader once to give it its own position (`telex recv --as claude`, and
-`telex recv --as codex` where Codex is used), and only then start `wait` and the
-watcher again. An old skill copy still runs a plain `telex wait` with no `--as`,
-which reads the old shared cursor while the hook reads `claude`'s, so every
-message is shown twice. Running each reader once first also closes the
-first-start window described in
+`git pull` does not update it. Work in this order:
+
+1. Stop every running `telex wait`, the Codex watcher, and the agent sessions
+   that use telex. The hook changes the moment you pull; anything still reading
+   the old way would show each message a second time.
+2. Pull. After pulling an update, re-copy both `SKILL.md` files
+   (`claude-integration/SKILL.md` to `~/.claude/skills/telex/SKILL.md`, and
+   `codex-integration/SKILL.md` to `~/.agents/skills/telex/SKILL.md` where Codex
+   is used).
+3. Run each named reader once to give it its own position
+   (`telex recv --as claude`, and `telex recv --as codex` where Codex is used).
+   This prints any mail waiting for that agent and marks it read, so pass on
+   whatever it shows.
+4. Start new agent sessions and the watcher. A session that was already open
+   still has the old skill text and would go back to the old command.
+
+An old skill copy still runs a plain `telex wait` with no `--as`, which reads
+the old shared cursor while the hook reads `claude`'s, so every message is
+shown twice. Step 3 also closes the first-start window described in
 [Files, locks and security](files-and-security.md). Update both machines
 together.

@@ -143,8 +143,8 @@ agents on one inbox, say `claude` and `codex`, each see their own mail and the
 unaddressed mail exactly once, in order, whatever the other does. With neither
 `--as` nor `TELEX_AGENT` you are the unnamed reader: you see everything and use
 the plain `state` file, as before. An invalid `TELEX_AGENT` makes `telex send`,
-`recv`, `wait` and `watch` exit 1 with `invalid agent name: ... (TELEX_AGENT)`;
-an empty value is the same as unset. The Claude Code hook ignores `TELEX_AGENT`
+`recv`, `wait` and `watch` exit 1 with `invalid agent name: ... (TELEX_AGENT)`
+when no `--as` is given; an empty value is the same as unset. The Claude Code hook ignores `TELEX_AGENT`
 and always reads as `claude`.
 
 ```
