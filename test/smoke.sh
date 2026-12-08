@@ -3430,12 +3430,187 @@ ok "[reader] help lists --as for wait" grep -q 'telex wait .*--as NAME' <<<"$rd_
 ok "[reader] help lists --as for watch" grep -q 'telex watch .*--as NAME' <<<"$rd_help"
 }
 
+part_p34() {
+# ---- compact with several cursors: cut at the smallest reader cursor
+# cm_seed MACHINE: ten messages m1..m10 on an initialised machine; to: claude (odd), codex (even), none for m5 and m10
+cm_seed() {
+  fresh_machine "$1" >/dev/null
+  tx "$1" init --peer user@host --name "$1" >/dev/null 2>&1
+  rm -f "$T/$1/state"
+  ruby -Eutf-8 -rjson -e 'to = { 1 => "claude", 2 => "codex", 3 => "claude", 4 => "codex", 6 => "codex", 7 => "claude", 8 => "codex", 9 => "claude" }
+    File.write(ARGV[0], (1..10).map { |i| h = { "id" => "m#{i}", "from" => "x", "at" => "t", "received_at" => "t", "type" => "message", "body" => "body m#{i}" }
+      h["to"] = to[i] if to[i]
+      JSON.generate(h) + "\n" }.join)' "$T/$1/inbox.jsonl"
+}
+# cm_ids FILE: the ids in a --json output, comma-joined
+cm_ids() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }.join(",")' "$1"; }
+# cm_read MACHINE ARGS...: recv --json with ARGS as comma-joined ids
+cm_read() { local m="$1"; shift; tx "$m" recv --json "$@" >"$T/cm.read" 2>/dev/null; cm_ids "$T/cm.read"; }
+cm_state() { cat "$T/$1/state${2:-}" 2>/dev/null; }
+
+# two named cursors, no legacy state
+cm_seed cmA
+printf 8 >"$T/cmA/state.claude"; printf 3 >"$T/cmA/state.codex"
+cm_out="$(tx cmA compact --keep 0 2>&1)"
+ok "[compact] cuts at the smallest cursor: removed 3, kept 0" test "$(head -n1 <<<"$cm_out")" = "telex compact: removed 3, kept 0"
+ok "[compact] names the holder: reader codex" test "$(sed -n 2p <<<"$cm_out")" = "telex compact: held back by reader codex (cursor 3 of 10 messages)"
+ok "[compact] output is exactly two lines" test "$(grep -c '' <<<"$cm_out")" = "2"
+ok "[compact] state.claude moved to 5" test "$(cm_state cmA .claude)" = "5"
+ok "[compact] state.codex moved to 0" test "$(cm_state cmA .codex)" = "0"
+ok "[compact] no legacy state file was created" test ! -e "$T/cmA/state"
+ok "[compact] seven lines remain" test "$(inbox_ids cmA)" = "m4,m5,m6,m7,m8,m9,m10"
+ok "[compact] codex then reads exactly its unread messages" test "$(cm_read cmA --as codex)" = "m4,m5,m6,m8,m10"
+ok "[compact] claude then reads exactly its unread messages" test "$(cm_read cmA --as claude)" = "m9,m10"
+ok "[compact] nothing is left for either reader" test "$(cm_read cmA --as codex)" = "" -a "$(cm_read cmA --as claude)" = ""
+
+# a legacy cursor holds back the lot
+cm_seed cmB
+printf 8 >"$T/cmB/state.claude"; printf 3 >"$T/cmB/state.codex"; printf 2 >"$T/cmB/state"
+cm_out="$(tx cmB compact --keep 0 2>&1)"
+ok "[compact] legacy state at 2: removed 2" test "$(head -n1 <<<"$cm_out")" = "telex compact: removed 2, kept 0"
+ok "[compact] second line names the unnamed reader" test "$(sed -n 2p <<<"$cm_out")" = "telex compact: held back by the unnamed reader (state) (cursor 2 of 10 messages)"
+ok "[compact] all three cursors shift by 2" test "$(cm_state cmB)" = "0" -a "$(cm_state cmB .claude)" = "6" -a "$(cm_state cmB .codex)" = "1"
+ok "[compact] the legacy reader still sees m3..m10" test "$(cm_read cmB)" = "m3,m4,m5,m6,m7,m8,m9,m10"
+ok "[compact] codex still sees m4..m10 for it" test "$(cm_read cmB --as codex)" = "m4,m5,m6,m8,m10"
+
+# ties
+cm_seed cmC
+printf 4 >"$T/cmC/state.codex"; printf 4 >"$T/cmC/state"; printf 9 >"$T/cmC/state.claude"
+ok "[compact] unnamed beats named on a tie" test "$(tx cmC compact --keep 0 2>&1 | sed -n 2p)" = "telex compact: held back by the unnamed reader (state) (cursor 4 of 10 messages)"
+cm_seed cmD
+printf 4 >"$T/cmD/state.codex"; printf 4 >"$T/cmD/state.claude"; printf 9 >"$T/cmD/state.zed"
+ok "[compact] alphabetically first named reader on a tie" test "$(tx cmD compact --keep 0 2>&1 | sed -n 2p)" = "telex compact: held back by reader claude (cursor 4 of 10 messages)"
+cm_seed cmE
+printf 5 >"$T/cmE/state.codex"; printf 5 >"$T/cmE/state.claude"
+ok "[compact] equal cursors: one line only" test "$(tx cmE compact --keep 0 2>&1)" = "telex compact: removed 5, kept 0"
+cm_seed cmF
+printf 6 >"$T/cmF/state.codex"
+ok "[compact] a single cursor: one line only" test "$(tx cmF compact --keep 0 2>&1)" = "telex compact: removed 6, kept 0"
+ok "[compact] and the single named cursor moved, not state" test "$(cm_state cmF .codex)" = "0" -a ! -e "$T/cmF/state"
+
+# --keep with two cursors
+cm_seed cmG
+printf 8 >"$T/cmG/state.claude"; printf 6 >"$T/cmG/state.codex"
+ok "[compact] --keep 2 with cursors 8 and 6: removed 4, kept 2" test "$(tx cmG compact --keep 2 2>&1 | head -n1)" = "telex compact: removed 4, kept 2"
+ok "[compact] cursors become 4 and 2" test "$(cm_state cmG .claude)" = "4" -a "$(cm_state cmG .codex)" = "2"
+ok "[compact] six lines remain" test "$(inbox_ids cmG)" = "m5,m6,m7,m8,m9,m10"
+
+# garbage and oversized cursors count as 0
+cm_seed cmH
+printf 8 >"$T/cmH/state.claude"; printf 'garbage' >"$T/cmH/state.codex"
+cm_out="$(tx cmH compact --keep 0 2>&1)"
+ok "[compact] a garbage cursor counts as 0: nothing removed" test "$(head -n1 <<<"$cm_out")" = "telex compact: removed 0, kept 0"
+ok "[compact] and it is named as the holder" test "$(sed -n 2p <<<"$cm_out")" = "telex compact: held back by reader codex (cursor 0 of 10 messages)"
+ok "[compact] no cursor moved forward" test "$(cm_state cmH .claude)" = "8" -a "$(cm_state cmH .codex)" = "0"
+ok "[compact] inbox untouched" test "$(inbox_lines cmH)" = "10"
+cm_seed cmI
+printf 8 >"$T/cmI/state.claude"; printf 99 >"$T/cmI/state.codex"
+ok "[compact] an oversized cursor counts as 0 too" test "$(tx cmI compact --keep 0 2>&1 | head -n1)" = "telex compact: removed 0, kept 0"
+ok "[compact] and claude's cursor is unchanged" test "$(cm_state cmI .claude)" = "8"
+
+# files that are not cursors are ignored
+cm_seed cmJ
+printf 8 >"$T/cmJ/state.claude"; printf 1234 >"$T/cmJ/state.lock"; printf 0 >"$T/cmJ/state.claude.123.tmp"; printf 0 >"$T/cmJ/state.Bad"; printf 0 >"$T/cmJ/state.has space"
+cm_out="$(tx cmJ compact --keep 0 2>&1)"
+ok "[compact] state.lock, *.tmp and bad names are ignored" test "$cm_out" = "telex compact: removed 8, kept 0"
+ok "[compact] state.lock was not rewritten" test "$(cat "$T/cmJ/state.lock")" = "1234"
+ok "[compact] the stray tmp file was not rewritten" test "$(cat "$T/cmJ/state.claude.123.tmp")" = "0"
+ok "[compact] state.claude moved to 0" test "$(cm_state cmJ .claude)" = "0"
+
+# no state files at all: as before
+cm_seed cmK
+cm_out="$(tx cmK compact --keep 4 2>&1)"
+ok "[compact] no state files: output as before" test "$cm_out" = "telex compact: removed 0, kept 0"
+ok "[compact] and the legacy state is written as 0" test "$(cm_state cmK)" = "0"
+ok "[compact] and no named cursor was invented" test "$(ls "$T/cmK" | grep -c '^state\.')" = "1"
+
+# a state file that is not a regular file
+cm_seed cmL
+printf 8 >"$T/cmL/state.claude"; ln -s state.claude "$T/cmL/state.codex"
+cm_err="$(tx cmL compact --keep 0 2>&1 >/dev/null)"; cm_rc=$?
+ok "[compact] a symlinked cursor exits 1" test "$cm_rc" = "1"
+ok "[compact] and says cannot use <path> in one line" test "$(grep -c '' <<<"$cm_err")" = "1" -a "$(grep -c "^telex: cannot use $T/cmL/state.codex: " <<<"$cm_err")" = "1"
+ok "[compact] the inbox is unchanged" test "$(inbox_lines cmL)" = "10"
+ok "[compact] and state.claude too" test "$(cm_state cmL .claude)" = "8"
+cm_seed cmM
+printf 8 >"$T/cmM/state.claude"; mkfifo "$T/cmM/state.codex"
+cm_err="$(tx cmM compact --keep 0 2>&1 >/dev/null </dev/null)"; cm_rc=$?
+ok "[compact] a FIFO cursor exits 1 without blocking" test "$cm_rc" = "1" -a "$(grep -c "^telex: cannot use $T/cmM/state.codex: " <<<"$cm_err")" = "1"
+ok "[compact] the inbox is unchanged (FIFO)" test "$(inbox_lines cmM)" = "10"
+
+# a torn tail survives with several cursors
+cm_seed cmN
+printf 6 >"$T/cmN/state.claude"; printf 4 >"$T/cmN/state.codex"
+printf '%s' '{"id":"torn","bod' >>"$T/cmN/inbox.jsonl"
+cm_out="$(tx cmN compact --keep 0 2>&1)"
+ok "[compact] torn tail: M counts complete lines only" test "$(sed -n 2p <<<"$cm_out")" = "telex compact: held back by reader codex (cursor 4 of 10 messages)"
+ok "[compact] the torn tail is kept" test "$(tail -c 17 "$T/cmN/inbox.jsonl")" = '{"id":"torn","bod'
+ok "[compact] no temp file left" test -z "$(ls "$T/cmN" | grep '\.tmp$')"
+
+# the inbox rename fails after the cursors were written: no reader misses an unread message
+cm_rename_fail() {
+  TELEX_HOME="$1" TELEX_BIN="$ROOT/bin/telex" ruby -Eutf-8 -e '
+    class << File
+      alias_method :__rename, :rename
+      def rename(from, to); raise Errno::EIO, to if to.to_s.end_with?("/inbox.jsonl"); __rename(from, to); end
+    end
+    ARGV.replace(%w[compact --keep 0])
+    load ENV["TELEX_BIN"]'
+}
+cm_seed cmO
+printf 8 >"$T/cmO/state.claude"; printf 3 >"$T/cmO/state.codex"
+cm_err="$(cm_rename_fail "$T/cmO" 2>&1 >/dev/null)"; cm_rc=$?
+ok "[compact] a failing inbox rename exits 1 with one telex: line" test "$cm_rc" = "1" -a "$(grep -c '' <<<"$cm_err")" = "1" -a "$(grep -c '^telex: ' <<<"$cm_err")" = "1"
+ok "[compact] the inbox is unchanged after the failed rename" test "$(inbox_lines cmO)" = "10"
+ok "[compact] cursors were written first" test "$(cm_state cmO .claude)" = "5" -a "$(cm_state cmO .codex)" = "0"
+cm_cl="$(cm_read cmO --as claude)"; cm_cx="$(cm_read cmO --as codex)"
+ok "[compact] claude still sees its unread m9 and m10" grep -q 'm9,m10$' <<<"$cm_cl"
+ok "[compact] claude may only repeat read ones (m7, m9... after cursor 5)" test "$cm_cl" = "m7,m9,m10"
+ok "[compact] codex sees everything for it from the start" test "$cm_cx" = "m2,m4,m5,m6,m8,m10"
+ok "[compact] no temp file left after the failed rename" test -z "$(ls "$T/cmO" | grep '\.tmp$')"
+
+# many ingests racing repeated compactions while two readers poll
+fresh_machine cmR >/dev/null
+tx cmR init --peer user@host --name cmr >/dev/null 2>&1
+tx cmR recv --as one >/dev/null 2>&1; tx cmR recv --as two >/dev/null 2>&1
+: >"$T/cmR.one"; : >"$T/cmR.two"
+cm_pids=()
+for w in 1 2 3 4; do
+  ( for i in 1 2 3 4 5 6 7 8 9 10 11 12; do printf '{"id":"w%s-%s","body":"x"}' "$w" "$i" | tx cmR ingest >/dev/null 2>&1; done ) &
+  cm_pids+=($!)
+done
+cm_alive() { local wp; for wp in "${cm_pids[@]}"; do kill -0 "$wp" 2>/dev/null && return 0; done; return 1; }
+cm_rounds=0
+while cm_alive && [ "$cm_rounds" -lt 400 ]; do
+  tx cmR recv --json --as one >>"$T/cmR.one" 2>/dev/null
+  tx cmR compact --keep 0 >/dev/null 2>&1
+  tx cmR recv --json --as two >>"$T/cmR.two" 2>/dev/null
+  tx cmR compact --keep 0 >/dev/null 2>&1
+  cm_rounds=$((cm_rounds + 1))
+done
+wait
+tx cmR recv --json --as one >>"$T/cmR.one" 2>/dev/null
+tx cmR recv --json --as two >>"$T/cmR.two" 2>/dev/null
+ok "[compact] compact ran while ingests were in flight" test "$cm_rounds" -ge 2
+for cm_who in one two; do
+  cm_missing="$(ruby -Eutf-8 -rjson -e 'want = (1..4).flat_map { |w| (1..12).map { |i| "w#{w}-#{i}" } }
+    have = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }
+    puts((want - have).size)' "$T/cmR.$cm_who")"
+  ok "[compact] reader $cm_who was shown every id" test "$cm_missing" = "0"
+  ok "[compact] reader $cm_who was shown no id twice" test "$(ruby -Eutf-8 -rjson -e 'ids = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }; puts ids.size - ids.uniq.size' "$T/cmR.$cm_who")" = "0"
+done
+
+# help text
+cm_help="$(tx cmA help 2>&1 | sed -n '/^  telex compact/,/^  telex watch/p')"
+ok "[compact] usage says the smallest cursor decides" grep -qi 'smallest' <<<"$cm_help"
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33 p34"
 # parts that take longest start first
 SLOW_FIRST="p21 p02 p24 p17 p22 p15 p19 p28 p29 p30 p25 p26 p27 p13 p10"
 

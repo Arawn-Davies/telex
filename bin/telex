@@ -1338,12 +1338,29 @@ def cmd_wait(args)
 end
 
 # --- compact ------------------------------------------------------------------
-# Manual only: nothing compacts the inbox automatically. Removes already-read
-# lines (those before the recv cursor) except the newest N, keeps every unread
-# line, and sets the cursor to the number of kept read lines. ids that have
-# aged out of the kept window are no longer de-duped by ingest.
+# Manual only: nothing compacts the inbox automatically. Removes lines that
+# every reader has already read (those before the smallest cursor) except the
+# newest N, keeps every line some reader has not read, and moves every cursor
+# back by the number of lines removed. ids that have aged out of the kept
+# window are no longer de-duped by ingest.
 
 DEFAULT_KEEP = 1000
+
+# Every reader that has a cursor file: { reader => effective cursor }, the
+# legacy `state` under the key nil and each `state.NAME` under NAME. Only files
+# that exist count, so a reader that has not read yet holds nothing back;
+# state.lock, temp files and anything else that is not a valid name are not
+# cursors. A file that is not a regular file is an error, as for the readers.
+# The caller holds state.lock.
+def reader_cursors(line_count)
+  names = Dir.children(CONFIG_DIR).filter_map do |entry|
+    name = entry.delete_prefix("state.")
+    name if entry.start_with?("state.") && agent_name?(name)
+  end
+  readers = names.sort
+  readers.unshift(nil) if cursor_file?(nil)
+  readers.to_h { |reader| [reader, effective_cursor(cursor_get(reader), line_count)] }
+end
 
 def cmd_compact(args)
   keep = DEFAULT_KEEP
@@ -1356,24 +1373,35 @@ def cmd_compact(args)
   load_config
 
   removed = kept = 0
+  held_back = nil
   begin
     with_state_lock do
       with_locked_inbox(File::RDWR | File::CREAT, File::LOCK_EX) do |f|
         lines = f.binmode.read.to_s.lines
         torn = lines.pop if lines.last && !lines.last.end_with?("\n")
-        read_count = effective_cursor(cursor_get, lines.size)
+        cursors = reader_cursors(lines.size)
+        read_count = cursors.values.min || 0
         kept = [keep, read_count].min
         removed = read_count - kept
+        if cursors.size > 1 && cursors.values.uniq.size > 1
+          # the unnamed reader (nil) comes first in the hash, then names in order
+          who, at = cursors.min_by { |_, c| c }
+          held_back = [who, at, lines.size]
+        end
         tmp = nil
         begin
           if removed.positive?
             tmp = write_temp(INBOX_FILE, lines[removed..].join + torn.to_s)
           end
-          # The cursor is written first, then the inbox is replaced: a failure or
-          # kill in between leaves a cursor that is too small, which only shows
-          # already-read messages again. The other order could leave a cursor
-          # past the end of the new inbox, hiding unread messages.
-          cursor_set(kept)
+          # Every cursor is written first, then the inbox is replaced: a failure
+          # or kill in between leaves cursors that are too small, which only
+          # shows already-read messages again. The other order could leave a
+          # cursor past the end of the new inbox, hiding unread messages.
+          if cursors.empty?
+            cursor_set(kept)
+          else
+            cursors.each { |reader, c| cursor_set(c - removed, reader) }
+          end
           File.rename(tmp, INBOX_FILE) if tmp
         ensure
           remove_temp(tmp)
@@ -1384,6 +1412,11 @@ def cmd_compact(args)
     die "compact failed: #{e.message}"
   end
   puts "telex compact: removed #{removed}, kept #{kept}"
+  return unless held_back
+
+  who, at, total = held_back
+  name = who ? "reader #{who}" : "the unnamed reader (state)"
+  puts "telex compact: held back by #{name} (cursor #{at} of #{total} messages)"
 end
 
 def cmd_watch(args)
@@ -1635,10 +1668,12 @@ USAGE = <<~TXT
 
     telex compact [--keep N]
         Manual inbox housekeeping; nothing runs it for you. Removes messages
-        you have already read (those before the recv cursor) except the
-        newest N of them (default 1000), keeps every unread message, and
-        prints "telex compact: removed X, kept Y" (Y counts the read
-        messages kept). A message id older than the kept window is
+        that every reader has already read (those before the smallest
+        cursor of `state` and every `state.NAME`) except the newest N of
+        them (default 1000), keeps every message some reader has not read,
+        and prints "telex compact: removed X, kept Y" (Y counts the read
+        messages kept). When the cursors differ, a second line names the
+        reader that held compaction back. A message id older than the kept window is
         no longer de-duped: a late retry of it would be accepted again.
 
     telex watch [--as NAME]
