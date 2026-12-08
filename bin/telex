@@ -1061,12 +1061,13 @@ end
 # First use of a named reader: its cursor is a snapshot of the legacy cursor
 # taken once, not a pointer that goes on following it, so it is written now
 # even when nothing is shown. The caller holds state.lock. SEED, if given, is the
-# snapshot a waiting reader took at start-up and is pinned instead of the live value.
+# snapshot a waiting reader took at start-up (see seed_cursor) and is pinned
+# instead of the live value.
 def pin_cursor(reader, seed = nil)
   return if cursor_file?(reader)
 
-  count = read_inbox_lines_or_die.length
-  cursor_set(effective_cursor(cursor_get(reader, seed), count), reader)
+  lines, identity = read_inbox_snapshot_or_die
+  cursor_set(effective_cursor(cursor_get(reader, seed_cursor(seed, identity)), lines.length), reader)
 end
 
 # Whether READER is meant to see ENVELOPE: the legacy reader (nil) sees all;
@@ -1164,6 +1165,20 @@ rescue SystemCallError => e
   die "cannot read inbox #{INBOX_FILE}: #{e.message}"
 end
 
+def read_inbox_snapshot_or_die
+  read_inbox_snapshot
+rescue SystemCallError => e
+  die "cannot read inbox #{INBOX_FILE}: #{e.message}"
+end
+
+# A waiting reader's start-up SEED, [cursor, inbox identity], as a cursor for
+# lines read from the inbox file with IDENTITY. compact renames a new file into
+# place whenever it removes lines, which shifts every line index; a seed taken
+# from another file is then 0 (lines shown again, never skipped). nil stays nil.
+def seed_cursor(seed, identity)
+  seed && (seed[1] == identity ? seed[0] : 0)
+end
+
 def cmd_recv(args)
   show_all = false
   as_json = false
@@ -1209,11 +1224,11 @@ def cmd_recv(args)
 end
 
 def recv_print(show_all, as_json, save_dir, reader: nil, seed: nil, announce_empty: true)
-  lines = read_inbox_lines_or_die
+  lines, identity = read_inbox_snapshot_or_die
   start = 0
   unless show_all
     pinning = reader && !cursor_file?(reader)
-    cursor = cursor_get(reader, seed)
+    cursor = cursor_get(reader, seed_cursor(seed, identity))
     # A cursor beyond the complete lines is not trusted (see effective_cursor):
     # recv starts from 0, and the cursor is written after what it shows.
     start = effective_cursor(cursor, lines.length)
@@ -1278,8 +1293,8 @@ WAIT_TIMED_OUT = 2  # exit status when --timeout passes with nothing new
 # unreadable line counts (recv warns about it, as it does for the legacy
 # reader), a line addressed to another agent does not. Takes no lock.
 def unread_in_inbox?(reader = nil, seed = nil)
-  lines = read_inbox_lines_or_die
-  cursor = effective_cursor(cursor_get(reader, seed), lines.length)
+  lines, identity = read_inbox_snapshot_or_die
+  cursor = effective_cursor(cursor_get(reader, seed_cursor(seed, identity)), lines.length)
   return lines.length > cursor if reader.nil?
 
   (lines[cursor..] || []).any? do |line|
@@ -1322,16 +1337,27 @@ def cmd_wait(args)
   # Until its own cursor file exists a named reader works from the legacy cursor
   # as it was at start-up, never the live one: a legacy recv that runs meanwhile
   # must not move it past mail addressed to this reader. At worst a message is
-  # shown twice, never lost.
+  # shown twice, never lost. The snapshot is a line index in the inbox file of
+  # that moment, so the file's identity is taken first and goes with it (see
+  # seed_cursor), and the file is held open until the seed is dropped, so that
+  # no later file can reuse its inode number.
   seed = nil
+  held = nil
   if reader && !cursor_file?(reader)
+    held = begin
+      File.open(INBOX_FILE, File::RDONLY | File::NONBLOCK)
+    rescue SystemCallError
+      nil
+    end
+    st = held&.stat
     count = read_inbox_lines_or_die.length
-    seed = effective_cursor(cursor_get, count)
+    seed = [effective_cursor(cursor_get, count), st && [st.dev, st.ino]]
   end
   loop do
     # A named reader's first cursor write, taken without queueing for state.lock
     # like the rest of wait; until it succeeds the start-up snapshot is its position.
     seed = nil if seed && cursor_file?(reader)
+    held&.close if seed.nil?
     pinned = true if seed.nil?
     unless pinned
       lock, got = open_lock(STATE_LOCK, File::LOCK_EX | File::LOCK_NB)

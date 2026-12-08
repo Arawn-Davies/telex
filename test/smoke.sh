@@ -3336,6 +3336,86 @@ ok "[reader] race: wait exits 0" test "$rd_rc" = "0"
 rd_all="$(cat "$T/rd.v.out"; tx rdV recv --json --as codex 2>/dev/null)"
 ok "[reader] race: codex gets x1 exactly once, from wait or the next recv" test "$(grep -c '"id":"x1"' <<<"$rd_all")" = "1"
 
+# wait's start-up position is a line index in the inbox file of that moment. A
+# compact in the window before the pin renames a new inbox into place and moves
+# every cursor file, but not wait's snapshot: wait must then start from 0 (at worst
+# a repeat), never skip what arrives later. A stand-in makes only wait's own
+# non-blocking state.lock attempts fail until a gate file exists (compact and every
+# other command lock as usual); rdsleep marks wait's first sleep, after the snapshot.
+cat >"$T/rdlib/rdbusy.rb" <<'RB'
+module RdBusyStateLock
+  def flock(op)
+    return false if path.end_with?("state.lock") && (op & File::LOCK_NB) != 0 && !File.exist?(ENV.fetch("RD_GATE"))
+
+    super
+  end
+end
+File.prepend(RdBusyStateLock)
+RB
+# rd_cwait MACHINE: start wait --json --as codex under both stand-ins; pid in rd_pid
+rd_cwait() {
+  RD_GATE="$T/$1.cw.gate" RD_SLEEP_MARK="$T/$1.cw.slept" TELEX_HOME="$T/$1" TELEX_SSH="$ROOT/test/fake_ssh" \
+    ruby -I "$T/rdlib" -rrdsleep -rrdbusy "$ROOT/bin/telex" wait --json --as codex --timeout 15 >"$T/$1.cw.out" 2>/dev/null &
+  rd_pid=$!
+}
+# rd_crace MACHINE ID [TO]: m1 read by the legacy reader, wait --as codex snapshots
+# cursor 1, compact --keep 0 empties the inbox, ID (to TO) arrives, the gate opens
+rd_crace() {
+  fresh_machine "$1" >/dev/null
+  tx "$1" init --peer user@host --name "$1" >/dev/null 2>&1
+  rd_in "$1" m1
+  tx "$1" recv >/dev/null 2>&1
+  rd_cwait "$1"
+  ok "[reader] compact race $2: wait has taken its snapshot (first sleep)" wait_for "$T/$1.cw.slept" slept 300
+  ok "[reader] compact race $2: compact removes the read line" test "$(tx "$1" compact --keep 0 2>&1)" = "telex compact: removed 1, kept 0"
+  ok "[reader] compact race $2: wait has not pinned" test ! -e "$T/$1/state.codex"
+  rd_in "$1" "$2" "${3:-}"
+  : >"$T/$1.cw.gate"
+  wait "$rd_pid"; rd_rc=$?
+  ok "[reader] compact race $2: wait exits 0" test "$rd_rc" = "0"
+  ok "[reader] compact race $2: and shows $2" test "$(rd_ids "$T/$1.cw.out")" = "$2"
+  ok "[reader] compact race $2: state.codex is the inbox line count" test "$(cat "$T/$1/state.codex" 2>/dev/null)" = "$(inbox_lines "$1")"
+  ok "[reader] compact race $2: a following recv --as codex prints nothing" test -z "$(tx "$1" recv --json --as codex 2>&1)"
+}
+rd_crace rdX y1 codex
+rd_crace rdY y2
+
+# compact removes nothing in the window (claude's cursor is 0): no new inbox file,
+# line indices unchanged, so the snapshot holds and read lines are not shown again
+fresh_machine rdZ >/dev/null
+tx rdZ init --peer user@host --name rdz >/dev/null 2>&1
+tx rdZ recv --as claude >/dev/null 2>&1
+rd_in rdZ m1
+rd_in rdZ m2
+tx rdZ recv >/dev/null 2>&1
+rd_cwait rdZ
+ok "[reader] compact keeps all: wait has taken its snapshot (first sleep)" wait_for "$T/rdZ.cw.slept" slept 300
+ok "[reader] compact keeps all: compact removes nothing" test "$(tx rdZ compact --keep 0 2>&1 | head -1)" = "telex compact: removed 0, kept 0"
+rd_in rdZ y3 codex
+: >"$T/rdZ.cw.gate"
+wait "$rd_pid"; rd_rc=$?
+ok "[reader] compact keeps all: wait exits 0" test "$rd_rc" = "0"
+ok "[reader] compact keeps all: and shows only y3, not the read m1 and m2" test "$(rd_ids "$T/rdZ.cw.out")" = "y3"
+ok "[reader] compact keeps all: state.codex is the inbox line count" test "$(cat "$T/rdZ/state.codex" 2>/dev/null)" = "3"
+
+# two compactions in the window: the second new inbox file must not pass for the
+# one wait started from (a file system may give it the first file's inode number)
+fresh_machine rdW >/dev/null
+tx rdW init --peer user@host --name rdw >/dev/null 2>&1
+rd_in rdW m1
+tx rdW recv >/dev/null 2>&1
+rd_cwait rdW
+ok "[reader] two compacts: wait has taken its snapshot (first sleep)" wait_for "$T/rdW.cw.slept" slept 300
+ok "[reader] two compacts: the first removes m1" test "$(tx rdW compact --keep 0 2>&1)" = "telex compact: removed 1, kept 0"
+rd_in rdW n1
+tx rdW recv >/dev/null 2>&1
+ok "[reader] two compacts: the second removes n1" test "$(tx rdW compact --keep 0 2>&1)" = "telex compact: removed 1, kept 0"
+rd_in rdW y4 codex
+: >"$T/rdW.cw.gate"
+wait "$rd_pid"; rd_rc=$?
+ok "[reader] two compacts: wait exits 0" test "$rd_rc" = "0"
+ok "[reader] two compacts: and shows y4" test "$(rd_ids "$T/rdW.cw.out")" = "y4"
+
 # only mail for another agent: recv says so, wait does not wake
 fresh_machine rdB >/dev/null
 tx rdB init --peer user@host --name rdb >/dev/null 2>&1
