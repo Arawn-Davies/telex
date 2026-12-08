@@ -3179,12 +3179,209 @@ ok "[agent] help lists --to-agent" grep -q -- '--to-agent' <<<"$aa_help"
 ok "[agent] help lists --as under send" grep -q -- '--as NAME' <<<"$aa_help"
 }
 
+part_p33() {
+# ---- agent addressing: named readers with their own cursor (recv, wait, watch)
+# rd_in MACHINE ID [TO] [TYPE] [AGENT]: ingest an envelope with body "body ID"
+rd_in() {
+  ruby -Eutf-8 -rjson -e 'h = { "id" => ARGV[0], "from" => "peer", "at" => "t", "type" => (ARGV[2].to_s.empty? ? "message" : ARGV[2]), "body" => "body #{ARGV[0]}" }
+    h["to"] = ARGV[1] unless ARGV[1].to_s.empty?
+    h["agent"] = ARGV[3] unless ARGV[3].to_s.empty?
+    File.write(ARGV[4], JSON.generate(h))' "$2" "${3:-}" "${4:-}" "${5:-}" "$T/$2.json"
+  ingest_in "$1" "$T/$2.json" >/dev/null 2>&1
+}
+# rd_ids FILE: the ids in a --json output, comma-joined
+rd_ids() { ruby -Eutf-8 -rjson -e 'puts File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }.join(",")' "$1"; }
+# rd_read MACHINE ARGS...: recv --json with ARGS, as the comma-joined ids (warnings dropped)
+rd_read() { local m="$1"; shift; tx "$m" recv --json "$@" >"$T/rd.read" 2>/dev/null; rd_ids "$T/rd.read"; }
+# rd_lines TEXT: the number of lines in TEXT
+rd_lines() { printf '%s\n' "$1" | grep -c ''; }
+
+fresh_machine rdA >/dev/null
+tx rdA init --peer user@host --name rda >/dev/null 2>&1
+rd_in rdA u1; rd_in rdA c1 claude; rd_in rdA x1 codex; rd_in rdA u2; rd_in rdA c2 claude; rd_in rdA x2 codex
+ok "[reader] --as claude shows its own and unaddressed mail, in order" test "$(rd_read rdA --as claude)" = "u1,c1,u2,c2"
+ok "[reader] --as codex shows its own and unaddressed mail, in order" test "$(rd_read rdA --as codex)" = "u1,x1,u2,x2"
+ok "[reader] the legacy reader shows all six" test "$(rd_read rdA)" = "u1,c1,x1,u2,c2,x2"
+ok "[reader] a second --as claude prints nothing" test -z "$(tx rdA recv --json --as claude 2>&1)"
+ok "[reader] a second --as codex prints nothing" test -z "$(tx rdA recv --json --as codex 2>&1)"
+ok "[reader] a second plain recv prints nothing" test -z "$(tx rdA recv --json 2>&1)"
+ok "[reader] state.claude holds the line count" test "$(cat "$T/rdA/state.claude")" = "6"
+ok "[reader] state.codex holds the line count" test "$(cat "$T/rdA/state.codex")" = "6"
+
+# --all ignores the filter and moves no cursor
+rd_in rdA c3 claude
+rd_before="$(cat "$T/rdA/state.claude")"
+ok "[reader] recv --all --as claude shows every message" test "$(rd_read rdA --all --as claude)" = "u1,c1,x1,u2,c2,x2,c3"
+ok "[reader] recv --all leaves state.claude alone" test "$(cat "$T/rdA/state.claude")" = "$rd_before"
+ok "[reader] the message is still unread for claude afterwards" test "$(rd_read rdA --as claude)" = "c3"
+
+# interleaved readers on one inbox: nothing missed, nothing twice
+fresh_machine rdI >/dev/null
+tx rdI init --peer user@host --name rdi >/dev/null 2>&1
+: >"$T/rd.ic"; : >"$T/rd.ix"
+for rd_i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  case $((rd_i % 3)) in 0) rd_to= ;; 1) rd_to=claude ;; 2) rd_to=codex ;; esac
+  rd_in rdI "i$rd_i" "$rd_to"
+  if [ $((rd_i % 2)) = 1 ]; then tx rdI recv --json --as claude >>"$T/rd.ic" 2>/dev/null; else tx rdI recv --json --as codex >>"$T/rd.ix" 2>/dev/null; fi
+done
+tx rdI recv --json --as claude >>"$T/rd.ic" 2>/dev/null; tx rdI recv --json --as codex >>"$T/rd.ix" 2>/dev/null
+ok "[reader] interleaved: claude got its addressed and unaddressed ids once each, in order" test "$(rd_ids "$T/rd.ic")" = "i1,i3,i4,i6,i7,i9,i10,i12"
+ok "[reader] interleaved: codex got its addressed and unaddressed ids once each, in order" test "$(rd_ids "$T/rd.ix")" = "i2,i3,i5,i6,i8,i9,i11,i12"
+
+# first use: a new reader starts where the legacy cursor is
+fresh_machine rdF >/dev/null
+tx rdF init --peer user@host --name rdf >/dev/null 2>&1
+rd_in rdF f1; rd_in rdF f2; rd_in rdF f3
+tx rdF recv >/dev/null 2>&1
+ok "[reader] first use: --as claude prints nothing past the legacy cursor" test -z "$(tx rdF recv --json --as claude 2>&1)"
+ok "[reader] first use: the read did not create state.claude" test ! -e "$T/rdF/state.claude"
+ok "[reader] first use: another reader also starts there and creates nothing" test -z "$(tx rdF recv --json --as codex 2>&1)" -a ! -e "$T/rdF/state.codex"
+rd_in rdF f4
+ok "[reader] first use: a later unaddressed message is shown" test "$(rd_read rdF --as claude)" = "f4"
+ok "[reader] first use: state.claude now exists with the count" test "$(cat "$T/rdF/state.claude")" = "4"
+ok "[reader] the legacy cursor is unchanged by a named reader" test "$(cat "$T/rdF/state")" = "3"
+
+# only mail for another agent: recv says so, wait does not wake
+fresh_machine rdB >/dev/null
+tx rdB init --peer user@host --name rdb >/dev/null 2>&1
+rd_in rdB o1 codex
+rd_out="$(tx rdB recv --as claude 2>&1)"; rd_rc=$?
+ok "[reader] recv --as claude with only codex mail: exit 0" test "$rd_rc" = "0"
+ok "[reader] and says (no new messages)" test "$rd_out" = "(no new messages)"
+rd_out="$(tx rdB wait --as claude --timeout 1 2>&1)"; rd_rc=$?
+ok "[reader] wait --as claude with only codex mail times out, exit 2" test "$rd_rc" = "2"
+ok "[reader] and prints nothing" test -z "$rd_out"
+printf 'not json\n' >>"$T/rdB/inbox.jsonl"
+tx rdB wait --json --as claude --timeout 30 >"$T/rd.w.out" 2>"$T/rd.w.err" &
+rd_pid=$!
+ok "[reader] wait --as claude has finished its first look (marker warning)" wait_for "$T/rd.w.err" 'skipping unreadable inbox line' 300
+ok "[reader] and goes on blocking" kill -0 "$rd_pid"
+rd_in rdB o2 claude
+wait "$rd_pid"; rd_rc=$?
+ok "[reader] a message for claude wakes it, exit 0" test "$rd_rc" = "0"
+ok "[reader] and shows that message only" test "$(rd_ids "$T/rd.w.out")" = "o2"
+ok "[reader] codex still finds its message" test "$(rd_read rdB --as codex)" = "o1"
+
+# a message for codex arriving during the block does not wake claude's wait
+fresh_machine rdC >/dev/null
+tx rdC init --peer user@host --name rdc >/dev/null 2>&1
+printf 'not json\n' >>"$T/rdC/inbox.jsonl"
+tx rdC wait --json --as claude --timeout 60 >"$T/rd.c.out" 2>"$T/rd.c.err" &
+rd_pid=$!
+wait_for "$T/rd.c.err" 'skipping unreadable inbox line 1' 300
+# an unreadable line wakes the wait, so a warning means it has looked and is blocking again
+rd_in rdC k1 codex
+printf 'second marker\n' >>"$T/rdC/inbox.jsonl"
+ok "[reader] wait looked at the inbox again after codex's message (second marker)" wait_for "$T/rd.c.err" 'skipping unreadable inbox line 3' 300
+ok "[reader] wait --as claude stays blocked for codex mail" kill -0 "$rd_pid"
+ok "[reader] and printed nothing on stdout" test ! -s "$T/rd.c.out"
+ok "[reader] codex then reads that message" test "$(rd_read rdC --as codex)" = "k1"
+kill "$rd_pid" 2>/dev/null; wait "$rd_pid" 2>/dev/null
+
+# a hand-appended line with an invalid to is shown to every reader
+fresh_machine rdD >/dev/null
+tx rdD init --peer user@host --name rdd >/dev/null 2>&1
+printf '{"id":"bad1","from":"p","type":"message","body":"b","to":"Bad!"}\n' >>"$T/rdD/inbox.jsonl"
+ok "[reader] an invalid to is shown to claude" test "$(rd_read rdD --as claude)" = "bad1"
+ok "[reader] an invalid to is shown to codex" test "$(rd_read rdD --as codex)" = "bad1"
+ok "[reader] an invalid to is shown to the legacy reader" test "$(rd_read rdD)" = "bad1"
+
+# invalid reader names
+for rd_bad in lock 'Bad!'; do
+  rd_out="$(tx rdD recv --as "$rd_bad" 2>&1)"; rd_rc=$?
+  ok "[reader] recv --as $rd_bad exits 1" test "$rd_rc" = "1"
+  ok "[reader] recv --as $rd_bad says invalid agent name" grep -q 'invalid agent name' <<<"$rd_out"
+done
+ok "[reader] state.lock holds no digits afterwards" test -z "$(tr -dc '0-9' <"$T/rdD/state.lock")"
+rd_out="$(tx rdD recv --as $'a\nb' 2>&1)"; rd_rc=$?
+ok "[reader] --as with a newline exits 1" test "$rd_rc" = "1"
+ok "[reader] and gives a one-line error" test "$(rd_lines "$rd_out")" = "1"
+rd_out="$(tx rdD send --to-agent $'a\nb' x 2>&1)"
+ok "[reader] --to-agent with a newline gives a one-line error" test "$(rd_lines "$rd_out")" = "1"
+rd_out="$(TELEX_AGENT=$'a\x01b' tx rdD recv 2>&1)"
+ok "[reader] TELEX_AGENT with a control character gives a one-line error" test "$(rd_lines "$rd_out")" = "1"
+for rd_w in wait watch; do
+  tx rdD $rd_w --as 'Bad!' >"$T/rd.bw" 2>&1; rd_rc=$?
+  ok "[reader] $rd_w --as Bad! exits 1" test "$rd_rc" = "1"
+  ok "[reader] $rd_w --as Bad! says invalid agent name" grep -q 'invalid agent name' "$T/rd.bw"
+done
+
+# damaged named cursors
+fresh_machine rdG >/dev/null
+tx rdG init --peer user@host --name rdg >/dev/null 2>&1
+rd_in rdG g1 claude; rd_in rdG g2
+printf 'garbage' >"$T/rdG/state.claude"
+ok "[reader] a garbage state.claude counts as 0" test "$(rd_read rdG --as claude)" = "g1,g2"
+ok "[reader] and is repaired" test "$(cat "$T/rdG/state.claude")" = "2"
+printf '99999' >"$T/rdG/state.claude"
+ok "[reader] an oversized state.claude counts as 0" test "$(rd_read rdG --as claude)" = "g1,g2"
+ok "[reader] and is repaired too" test "$(cat "$T/rdG/state.claude")" = "2"
+rm -f "$T/rdG/state.claude"
+for rd_k in fifo symlink; do
+  case "$rd_k" in
+    fifo) mkfifo "$T/rdG/state.claude" ;;
+    symlink) printf 3 >"$T/rdG.target"; ln -s "$T/rdG.target" "$T/rdG/state.claude" ;;
+  esac
+  for rd_c in "recv --as claude" "wait --as claude --timeout 2"; do
+    # shellcheck disable=SC2086
+    run_bounded 10 "$T/rd.k.out" tx rdG $rd_c; rd_rc=$?
+    ok "[reader] $rd_c with a $rd_k as state.claude exits 1 without hanging" test "$rd_rc" = "1"
+    ok "[reader] $rd_c with a $rd_k is one cannot-use line" test "$(grep -c '' "$T/rd.k.out")" = "1"
+    ok "[reader] $rd_c with a $rd_k names state.claude" grep -q "^telex: cannot use $T/rdG/state.claude: " "$T/rd.k.out"
+  done
+  rm -f "$T/rdG/state.claude"
+done
+
+# watch
+fresh_machine rdW >/dev/null; fresh_machine rdWP >/dev/null
+tx rdW init --peer user@host --name rdw >/dev/null 2>&1
+FAKE_SSH_MODE=down FAKE_PEER_HOME="$T/rdWP" tx rdW send "queued" >/dev/null 2>&1
+rd_in rdW w1 claude; rd_in rdW w2 codex; rd_in rdW w3
+rd_out="$(FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/rdWP" tx rdW watch --as claude 2>&1)"
+ok "[reader] watch --as claude flushes the outbox" test "$(outbox_lines rdW)" = "0"
+ok "[reader] watch --as claude shows claude's mail" grep -q 'body w1' <<<"$rd_out"
+ok "[reader] watch --as claude shows unaddressed mail" grep -q 'body w3' <<<"$rd_out"
+fails "[reader] watch --as claude does not show codex's mail" grep -q 'body w2' <<<"$rd_out"
+ok "[reader] watch leaves codex's mail unread for codex" test "$(rd_read rdW --as codex)" = "w2,w3"
+fails "[reader] watch still rejects another argument" tx rdW watch extra
+fails "[reader] watch rejects --as together with an argument" tx rdW watch --as claude extra
+
+# human output
+fresh_machine rdH >/dev/null
+tx rdH init --peer user@host --name rdh >/dev/null 2>&1
+rd_in rdH h1 codex message claude; rd_in rdH h2
+rd_out="$(tx rdH recv --as codex 2>&1)"
+ok "[reader] the header of an addressed message shows /agent and to" grep -qxF '── from @peer/claude to codex at t ──' <<<"$rd_out"
+ok "[reader] the header of a plain message is unchanged" grep -qxF '── from @peer at t ──' <<<"$rd_out"
+
+# patches
+fresh_machine rdP >/dev/null
+tx rdP init --peer user@host --name rdp >/dev/null 2>&1
+rd_in rdP pc claude patch; rd_in rdP px codex patch
+tx rdP recv --as claude --save-patches "$T/rdP.patches" >/dev/null 2>&1
+ok "[reader] --save-patches with --as claude saves claude's patch" test -f "$T/rdP.patches/pc.patch"
+ok "[reader] and not codex's" test ! -e "$T/rdP.patches/px.patch"
+
+# environment default
+fresh_machine rdE >/dev/null
+tx rdE init --peer user@host --name rde >/dev/null 2>&1
+rd_in rdE e1 claude; rd_in rdE e2 codex; rd_in rdE e3
+ok "[reader] TELEX_AGENT=claude recv behaves as --as claude" test "$(TELEX_AGENT=claude rd_read rdE)" = "e1,e3"
+ok "[reader] and used state.claude, not state" test "$(cat "$T/rdE/state.claude")" = "3" -a ! -s "$T/rdE/state"
+ok "[reader] --as overrides TELEX_AGENT" test "$(TELEX_AGENT=claude rd_read rdE --as codex)" = "e2,e3"
+
+rd_help="$(tx rdE help 2>&1)"
+ok "[reader] help lists --as for recv" grep -q 'telex recv .*--as NAME' <<<"$rd_help"
+ok "[reader] help lists --as for wait" grep -q 'telex wait .*--as NAME' <<<"$rd_help"
+ok "[reader] help lists --as for watch" grep -q 'telex watch .*--as NAME' <<<"$rd_help"
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33"
 # parts that take longest start first
 SLOW_FIRST="p21 p02 p24 p17 p22 p15 p19 p28 p29 p30 p25 p26 p27 p13 p10"
 

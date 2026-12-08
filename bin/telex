@@ -208,7 +208,7 @@ def resolve_agent(option_value)
     value, source = ENV["TELEX_AGENT"], "TELEX_AGENT"
     return nil if value.nil? || value.empty?
   end
-  die "invalid agent name: #{value} (#{source})" unless agent_name?(value)
+  die "invalid agent name: #{one_line(value)} (#{source})" unless agent_name?(value)
   value
 end
 
@@ -840,7 +840,7 @@ def cmd_send(args)
     case name
     when "--to" then to_given = v.strip
     when "--to-agent"
-      die "invalid agent name: #{v} (--to-agent)" unless agent_name?(v)
+      die "invalid agent name: #{one_line(v)} (--to-agent)" unless agent_name?(v)
       to_agent = v
     when "--as" then as_agent = v
     when "--type"
@@ -980,15 +980,24 @@ end
 # Only a regular file is ever opened (a FIFO would block the read for ever while
 # state.lock is held): lstat first, then NONBLOCK|NOFOLLOW in case the entry is
 # swapped in between, and the opened handle is checked again.
-def cursor_read
-  not_regular_state! unless File.lstat(STATE_FILE).file?
+def cursor_read(reader = nil)
+  path = state_file(reader)
+  not_regular_state! unless File.lstat(path).file?
 
-  File.open(STATE_FILE, File::RDONLY | File::NONBLOCK | File::NOFOLLOW) do |f|
+  File.open(path, File::RDONLY | File::NONBLOCK | File::NOFOLLOW) do |f|
     not_regular_state! unless f.stat.file?
     f.read.to_s.strip.to_i
   end
 rescue Errno::ENOENT
-  0
+  # A named reader that has not read yet starts where the legacy cursor is.
+  # Nothing is written here: state.NAME is created by the reader's first save.
+  reader ? cursor_read : 0
+end
+
+# The cursor file of a reader: `state` for the legacy reader (nil), `state.NAME`
+# for a named one.
+def state_file(reader = nil)
+  reader ? "#{STATE_FILE}.#{reader}" : STATE_FILE
 end
 
 def not_regular_state!
@@ -1004,17 +1013,28 @@ def effective_cursor(cursor, count)
   cursor.between?(0, count) ? cursor : 0
 end
 
-def cursor_get
-  cursor_read
+def cursor_get(reader = nil)
+  cursor_read(reader)
 rescue SystemCallError => e
-  die "cannot use #{STATE_FILE}: #{e.message}"
+  # a reader without a file of its own yet fell back to the legacy cursor
+  path = state_file(reader)
+  path = STATE_FILE if reader && !File.symlink?(path) && !File.exist?(path)
+  die "cannot use #{path}: #{e.message}"
 end
 
-def cursor_set(n)
+def cursor_set(n, reader = nil)
   ensure_config_dir
-  write_atomic(STATE_FILE, n.to_s)
+  write_atomic(state_file(reader), n.to_s)
 rescue SystemCallError => e
-  die "cannot use #{STATE_FILE}: #{e.message}"
+  die "cannot use #{state_file(reader)}: #{e.message}"
+end
+
+# Whether READER is meant to see ENVELOPE: the legacy reader (nil) sees all;
+# a named reader sees what is unaddressed, addressed to it, or addressed to
+# something that is not a valid agent name (a hand-written or damaged `to`).
+def shown_to?(envelope, reader)
+  to = envelope["to"]
+  reader.nil? || !agent_name?(to) || to == reader
 end
 
 # File name stem for a saved patch: the id with anything outside [A-Za-z0-9_-]
@@ -1109,9 +1129,11 @@ def cmd_recv(args)
   as_json = false
   save_dir = nil
   save_count = 0
-  pairs, rest = parse_args(args, "--all" => :flag, "--json" => :flag, "--save-patches" => :dir_value)
+  as_given = nil
+  pairs, rest = parse_args(args, "--all" => :flag, "--json" => :flag, "--save-patches" => :dir_value, "--as" => :value)
   pairs.each do |name, v|
     case name
+    when "--as" then as_given = v
     when "--all" then show_all = true
     when "--json" then as_json = true
     when "--save-patches"
@@ -1122,6 +1144,7 @@ def cmd_recv(args)
   die "--save-patches given more than once" if save_count > 1
   die "recv takes no arguments (got: #{rest.join(" ")})" unless rest.empty?
 
+  reader = resolve_agent(as_given)
   save_given = save_count.positive?
   load_config # just to give a clean error if uninitialized
 
@@ -1139,22 +1162,22 @@ def cmd_recv(args)
   # A plain recv holds state.lock until its output is written and the cursor
   # saved: a message is only marked read after it was printed.
   if show_all
-    recv_print(true, as_json, save_dir)
+    recv_print(true, as_json, save_dir, reader: reader)
   else
-    with_state_lock { recv_print(false, as_json, save_dir) }
+    with_state_lock { recv_print(false, as_json, save_dir, reader: reader) }
   end
 end
 
-def recv_print(show_all, as_json, save_dir, announce_empty: true)
+def recv_print(show_all, as_json, save_dir, reader: nil, announce_empty: true)
   lines = read_inbox_lines_or_die
   start = 0
   unless show_all
-    cursor = cursor_get
+    cursor = cursor_get(reader)
     # A cursor beyond the complete lines is not trusted (see effective_cursor):
     # recv starts from 0, and the cursor is written after what it shows.
     start = effective_cursor(cursor, lines.length)
     # repaired before any empty return, or what arrives later would be hidden
-    cursor_set(start) if start != cursor
+    cursor_set(start, reader) if start != cursor
   end
   new_lines = lines[start..] || []
 
@@ -1170,6 +1193,8 @@ def recv_print(show_all, as_json, save_dir, announce_empty: true)
       warn "telex: skipping unreadable inbox line #{start + i + 1}"
       next
     end
+    next unless show_all || shown_to?(envelope, reader)
+
     shown += 1
     type = envelope["type"] || "message"
 
@@ -1186,13 +1211,15 @@ def recv_print(show_all, as_json, save_dir, announce_empty: true)
       puts envelope.to_json
     else
       tag = type == "message" ? "" : " [#{one_line(type)}]"
-      puts "── from @#{one_line(envelope["from"])}#{tag} at #{one_line(envelope["at"])} ──"
+      agent = envelope["agent"].is_a?(String) && !envelope["agent"].empty? ? "/#{one_line(envelope["agent"])}" : ""
+      to = envelope["to"].is_a?(String) && !envelope["to"].empty? ? " to #{one_line(envelope["to"])}" : ""
+      puts "── from @#{one_line(envelope["from"])}#{agent}#{to}#{tag} at #{one_line(envelope["at"])} ──"
       envelope["body"].to_s.scrub("?").each_line { |l| puts "  #{printable(l.chomp)}" }
       puts
     end
   end
 
-  cursor_set(lines.length) unless show_all
+  cursor_set(lines.length, reader) unless show_all
   puts "(no new messages)" if shown.zero? && announce_empty && !as_json
   shown.positive?
 end
@@ -1206,9 +1233,18 @@ end
 WAIT_INTERVAL = 0.5 # seconds between checks of the inbox file (size and identity)
 WAIT_TIMED_OUT = 2  # exit status when --timeout passes with nothing new
 
-def unread_in_inbox?
-  count = read_inbox_lines_or_die.length
-  count > effective_cursor(cursor_get, count)
+# Whether anything past READER's cursor would be shown: for a named reader an
+# unreadable line counts (recv warns about it, as it does for the legacy
+# reader), a line addressed to another agent does not. Takes no lock.
+def unread_in_inbox?(reader = nil)
+  lines = read_inbox_lines_or_die
+  cursor = effective_cursor(cursor_get(reader), lines.length)
+  return lines.length > cursor if reader.nil?
+
+  (lines[cursor..] || []).any? do |line|
+    envelope = parse_object(line)
+    envelope.nil? || shown_to?(envelope, reader)
+  end
 end
 
 # The inbox file's identity and size: an append changes the size, and compact
@@ -1223,9 +1259,11 @@ end
 def cmd_wait(args)
   as_json = false
   timeout = nil
-  pairs, rest = parse_args(args, "--json" => :flag, "--timeout" => :value)
+  as_given = nil
+  pairs, rest = parse_args(args, "--json" => :flag, "--timeout" => :value, "--as" => :value)
   pairs.each do |name, v|
     case name
+    when "--as" then as_given = v
     when "--json" then as_json = true
     when "--timeout"
       timeout = Float(v, exception: false)
@@ -1233,6 +1271,7 @@ def cmd_wait(args)
     end
   end
   die "wait takes no arguments (got: #{rest.join(" ")})" unless rest.empty?
+  reader = resolve_agent(as_given)
   load_config
 
   clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
@@ -1241,14 +1280,14 @@ def cmd_wait(args)
   loop do
     signature = inbox_signature
     # The inbox is read (and state.lock taken) only when the file changed.
-    if signature != seen && unread_in_inbox?
+    if signature != seen && unread_in_inbox?(reader)
       # Never queue for state.lock: a `recv` paused in a pager may hold it for
       # as long as it likes, and --timeout has to hold. A busy lock leaves the
       # change unrecorded, so the next round tries again.
       lock, got = open_lock(STATE_LOCK, File::LOCK_EX | File::LOCK_NB)
       begin
         if got
-          return if recv_print(false, as_json, nil, announce_empty: false)
+          return if recv_print(false, as_json, nil, reader: reader, announce_empty: false)
 
           seen = signature
         end
@@ -1314,7 +1353,28 @@ def cmd_compact(args)
 end
 
 def cmd_watch(args)
-  no_arguments!("watch", args)
+  # --as NAME is the only option; anything else is reported as before
+  as_given = nil
+  rest = []
+  i = 0
+  while i < args.length
+    a = args[i]
+    i += 1
+    if a == "--"
+      rest.concat(["--"], args[i..])
+      break
+    elsif a == "--as"
+      die "missing argument: --as" if i >= args.length
+      as_given = args[i]
+      i += 1
+    elsif a.start_with?("--as=")
+      as_given = a.partition("=").last
+    else
+      rest << a
+    end
+  end
+  no_arguments!("watch", rest)
+  reader = resolve_agent(as_given)
   cfg = load_config
   # a busy flush lock means another process is already flushing: skip it
   delivered = 0
@@ -1323,7 +1383,7 @@ def cmd_watch(args)
     delivered, blocked = drain_outbox(cfg, quiet: true) if locked
   end
   delivered += drain_after_unlock(cfg, quiet: true).first unless blocked
-  found = cmd_recv([])
+  found = cmd_recv(reader ? ["--as", reader] : [])
   bits = []
   bits << "flushed #{delivered} queued" if delivered.positive?
   bits << (found ? "new messages above" : "nothing new")
@@ -1520,20 +1580,24 @@ USAGE = <<~TXT
         the inbox, otherwise appends it. This is what the peer runs over ssh;
         you do not normally run it yourself.
 
-    telex recv [--all] [--json] [--save-patches DIR]
+    telex recv [--all] [--json] [--save-patches DIR] [--as NAME]
         Polls the LOCAL inbox for messages since you last checked: no
         network call, safe to run often. --save-patches writes any
         patch-typed message straight to a .patch file (DIR is required; a name
         clash with different content becomes <id>-2.patch, -3, ...). --all
         never moves the cursor and takes no lock, so it is safe to page.
+        --as NAME (or TELEX_AGENT) reads as the agent NAME: you see messages
+        addressed to NAME and unaddressed ones, and NAME keeps its own cursor
+        (state.NAME), starting from the plain cursor the first time.
 
-    telex wait [--json] [--timeout SECONDS]
+    telex wait [--json] [--timeout SECONDS] [--as NAME]
         Blocks until a message arrives, then shows it as `recv` would (and
         marks it read) and exits 0. Local inbox only: no network call and no
         flush. Meant to run as an agent's background task, so an arriving
         message wakes the agent without a polling prompt. With --timeout
         (seconds, e.g. 30 or 0.5) it exits 2, with nothing on stdout, if
-        nothing arrived in that time.
+        nothing arrived in that time. With --as NAME, as for recv, only
+        messages NAME would see wake it.
 
     telex compact [--keep N]
         Manual inbox housekeeping; nothing runs it for you. Removes messages
@@ -1543,7 +1607,7 @@ USAGE = <<~TXT
         messages kept). A message id older than the kept window is
         no longer de-duped: a late retry of it would be accepted again.
 
-    telex watch
+    telex watch [--as NAME]
         One poll pass for the /loop skill: flushes the outbox (skipped when
         another telex process is flushing), then checks the inbox. Exits 0 whether or not there was anything to send or
         read; exits non-zero only if telex is not initialised, the config is
