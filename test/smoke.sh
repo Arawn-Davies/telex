@@ -3099,12 +3099,92 @@ ok "[wait] SKILL.md tells the agent to keep telex wait running in the background
 fails "[wait] SKILL.md no longer tells the agent to drive watch with /loop" grep -q '/loop 1m /telex watch' "$ROOT/claude-integration/SKILL.md"
 }
 
+part_p32() {
+# ---- agent addressing: the `to` and `agent` envelope fields, send --to-agent / --as
+fresh_machine aaA >/dev/null; fresh_machine aaB >/dev/null
+tx aaA init --peer user@host --name aaa >/dev/null 2>&1
+aa_send() { FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/aaB" tx aaA send "$@"; }
+# aa_last: the newest peer inbox line, as a file of its own for json_get
+aa_last() { tail -n 1 "$T/aaB/inbox.jsonl" >"$T/aa.last"; }
+aa_count() { inbox_lines aaB; }
+
+aa_send --to-agent codex --as claude "addressed" >/dev/null 2>&1; aa_last
+ok "[agent] send --to-agent stores to on the peer" test "$(json_get "$T/aa.last" to)" = "codex"
+ok "[agent] send --as stores agent on the peer" test "$(json_get "$T/aa.last" agent)" = "claude"
+ok "[agent] the body is unchanged" test "$(json_get "$T/aa.last" body)" = "addressed"
+
+TELEX_AGENT=claude aa_send "from env" >/dev/null 2>&1; aa_last
+ok "[agent] TELEX_AGENT supplies agent when --as is absent" test "$(json_get "$T/aa.last" agent)" = "claude"
+ok "[agent] TELEX_AGENT does not set to" test "$(json_get "$T/aa.last" to)" = "MISSING"
+TELEX_AGENT=claude aa_send --as codex "override" >/dev/null 2>&1; aa_last
+ok "[agent] --as overrides TELEX_AGENT" test "$(json_get "$T/aa.last" agent)" = "codex"
+
+aa_send "plain" >/dev/null 2>&1; aa_last
+ok "[agent] a plain send stores no to" test "$(json_get "$T/aa.last" to)" = "MISSING"
+ok "[agent] a plain send stores no agent" test "$(json_get "$T/aa.last" agent)" = "MISSING"
+
+TELEX_AGENT='' aa_send "empty env" >/dev/null 2>&1; aa_last
+ok "[agent] an empty TELEX_AGENT is treated as unset" test "$(json_get "$T/aa.last" agent)" = "MISSING"
+
+aa_before="$(aa_count)"
+aa_bad() { # DESC ARGS...: exits 1, says invalid agent name, delivers and queues nothing
+  local desc="$1" out rc; shift
+  out="$(aa_send "$@" "x" 2>&1 >/dev/null)"; rc=$?
+  ok "[agent] $desc exits 1" test "$rc" = "1"
+  ok "[agent] $desc says invalid agent name" grep -q 'invalid agent name' <<<"$out"
+}
+aa_bad "--to-agent Bad!" --to-agent 'Bad!'
+aa_bad "--to-agent empty" --to-agent ''
+aa_bad "--as UPPER" --as UPPER
+aa_bad "--to-agent lock" --to-agent lock
+aa_bad "--as lock" --as lock
+aa_bad "a 33-character name" --as "$(printf 'a%.0s' $(seq 1 33))"
+ok "[agent] a 32-character name is accepted" aa_send --as "$(printf 'a%.0s' $(seq 1 32))" "long ok"
+aa_before=$((aa_before + 1))
+ok "[agent] nothing invalid reached the peer" test "$(aa_count)" = "$aa_before"
+ok "[agent] nothing invalid was queued" test "$(outbox_lines aaA)" = "0"
+
+aa_env_err="$(TELEX_AGENT='Bad!' aa_send "x" 2>&1 >/dev/null)"; aa_env_rc=$?
+ok "[agent] an invalid TELEX_AGENT exits 1" test "$aa_env_rc" = "1"
+ok "[agent] and names TELEX_AGENT" grep -q 'invalid agent name: Bad! (TELEX_AGENT)' <<<"$aa_env_err"
+aa_as_err="$(aa_send --as 'Bad!' "x" 2>&1 >/dev/null)"
+ok "[agent] an invalid --as names --as" grep -q 'invalid agent name: Bad! (--as)' <<<"$aa_as_err"
+
+# ingest keeps valid to/agent and drops invalid ones
+printf '{"id":"aai1","from":"p","type":"message","body":"v","to":"Bad!","agent":"x y"}' >"$T/aa.i1"
+printf '{"id":"aai2","from":"p","type":"message","body":"v","to":7,"agent":["a"]}' >"$T/aa.i2"
+printf '{"id":"aai3","from":"p","type":"message","body":"v","to":"codex","agent":"claude"}' >"$T/aa.i3"
+printf '{"id":"aai4","from":"p","type":"message","body":"v","to":"lock"}' >"$T/aa.i4"
+for n in 1 2 3 4; do ingest_in aaB "$T/aa.i$n" >/dev/null 2>&1; tail -n 1 "$T/aaB/inbox.jsonl" >"$T/aa.o$n"; done
+ok "[agent] ingest drops an invalid to" test "$(json_get "$T/aa.o1" to)" = "MISSING"
+ok "[agent] ingest drops an invalid agent" test "$(json_get "$T/aa.o1" agent)" = "MISSING"
+ok "[agent] ingest still stores the message with invalid fields" test "$(json_get "$T/aa.o1" body)" = "v"
+ok "[agent] ingest drops a non-string to" test "$(json_get "$T/aa.o2" to)" = "MISSING"
+ok "[agent] ingest drops a non-string agent" test "$(json_get "$T/aa.o2" agent)" = "MISSING"
+ok "[agent] ingest keeps a valid to" test "$(json_get "$T/aa.o3" to)" = "codex"
+ok "[agent] ingest keeps a valid agent" test "$(json_get "$T/aa.o3" agent)" = "claude"
+ok "[agent] ingest drops the reserved name lock" test "$(json_get "$T/aa.o4" to)" = "MISSING"
+
+# a queued addressed message keeps its fields through flush
+aa_n="$(aa_count)"
+FAKE_SSH_MODE=down FAKE_PEER_HOME="$T/aaB" tx aaA send --to-agent codex --as claude "queued addressed" >/dev/null 2>&1
+ok "[agent] an addressed send while the peer is down is queued" test "$(outbox_lines aaA)" = "1"
+FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/aaB" tx aaA flush >/dev/null 2>&1; aa_last
+ok "[agent] the flushed message arrived" test "$(json_get "$T/aa.last" body)" = "queued addressed"
+ok "[agent] it kept to" test "$(json_get "$T/aa.last" to)" = "codex"
+ok "[agent] it kept agent" test "$(json_get "$T/aa.last" agent)" = "claude"
+
+aa_help="$(tx aaA help 2>&1)"
+ok "[agent] help lists --to-agent" grep -q -- '--to-agent' <<<"$aa_help"
+ok "[agent] help lists --as under send" grep -q -- '--as NAME' <<<"$aa_help"
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32"
 # parts that take longest start first
 SLOW_FIRST="p21 p02 p24 p17 p22 p15 p19 p28 p29 p30 p25 p26 p27 p13 p10"
 

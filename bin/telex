@@ -192,6 +192,26 @@ def default_name
   ENV["TELEX_NAME"] || (`whoami`.strip rescue nil) || "unknown"
 end
 
+# An agent name addresses one agent on a machine: the envelope's `to` and
+# `agent` fields, `--to-agent`, `--as` and TELEX_AGENT. "lock" is reserved:
+# a reader's cursor lives in state.NAME and state.lock is the lock file.
+AGENT_NAME = /\A[a-z0-9][a-z0-9_-]{0,31}\z/
+
+def agent_name?(value)
+  value.is_a?(String) && value.match?(AGENT_NAME) && value != "lock"
+end
+
+# The sender's agent name: --as if given, else a non-empty TELEX_AGENT, else nil.
+def resolve_agent(option_value)
+  value, source = option_value, "--as"
+  if value.nil?
+    value, source = ENV["TELEX_AGENT"], "TELEX_AGENT"
+    return nil if value.nil? || value.empty?
+  end
+  die "invalid agent name: #{value} (#{source})" unless agent_name?(value)
+  value
+end
+
 # --- argument parsing --------------------------------------------------------
 # One parser for every command that takes options. Ruby 3.1's optparse cannot do
 # exact matching and still handle a bare "--" or "--opt=value", and its default
@@ -352,7 +372,7 @@ def normalise_envelope(payload)
   body = payload["body"]
   id = payload["id"]
   id = SecureRandom.uuid unless id.is_a?(String) && !id.strip.empty?
-  {
+  envelope = {
     "id" => id,
     "from" => payload["from"] || "unknown",
     "at" => payload["at"] || Time.now.utc.iso8601,
@@ -360,6 +380,9 @@ def normalise_envelope(payload)
     "type" => TYPES.include?(payload["type"]) ? payload["type"] : "message",
     "body" => body,
   }
+  envelope["to"] = payload["to"] if agent_name?(payload["to"])
+  envelope["agent"] = payload["agent"] if agent_name?(payload["agent"])
+  envelope
 end
 
 def cmd_ingest(args)
@@ -802,17 +825,24 @@ def cmd_send(args)
   type = "message"
   patch_file = nil
   use_diff = false
+  to_agent = nil
+  as_agent = nil
   # -h / --help is help only as the first argument: later on it may be part of
   # the message text (`telex send review the -h flag`), which needs a `--`.
   if args.first == "-h" || args.first == "--help"
     puts USAGE
     exit 0
   end
-  pairs, args = parse_args(args, { "--to" => :value, "--type" => :value, "--patch" => :value, "--diff" => :flag },
+  pairs, args = parse_args(args, { "--to" => :value, "--type" => :value, "--patch" => :value, "--diff" => :flag,
+                             "--to-agent" => :value, "--as" => :value },
                            false)
   pairs.each do |name, v|
     case name
     when "--to" then to_given = v.strip
+    when "--to-agent"
+      die "invalid agent name: #{v} (--to-agent)" unless agent_name?(v)
+      to_agent = v
+    when "--as" then as_agent = v
     when "--type"
       die "invalid argument: --type #{v}" unless TYPES.include?(v)
       type = v
@@ -824,6 +854,7 @@ def cmd_send(args)
       type = "patch"
     end
   end
+  sender_agent = resolve_agent(as_agent)
   cfg = load_config
   peer = cfg["peer"]
   die "--to must not be empty" if to_given&.empty?
@@ -857,6 +888,8 @@ def cmd_send(args)
     "type" => type,
     "body" => body,
   }
+  envelope["to"] = to_agent if to_agent
+  envelope["agent"] = sender_agent if sender_agent
 
   # `deliver` writes envelope.to_json to ssh's stdin, which is what the peer's
   # ingest measures against MAX_ENVELOPE_BYTES.
@@ -1445,7 +1478,7 @@ USAGE = <<~TXT
         is repeatable (e.g. --ssh-opt -i --ssh-opt ~/.ssh/key). ssh runs
         non-interactively, so authentication must be by SSH key.
 
-    telex send ("<text>" | -) [--type message|patch|prompt]
+    telex send ("<text>" | -) [--type message|patch|prompt] [--to-agent NAME] [--as NAME]
     telex send --patch <file>          # shorthand for --type patch
     telex send --diff                  # shorthand: body = `git diff` here
         Delivers by running `ssh <peer> telex ingest` with the message on
@@ -1465,6 +1498,10 @@ USAGE = <<~TXT
         --to TARGET overrides the configured peer for one send; such a send
         does not flush the outbox, and if it fails it is not queued (exit 1).
         A --to that names the configured peer is a plain send.
+        --to-agent NAME addresses the message to one agent on the peer (the
+        envelope's `to`); --as NAME says which agent is sending (`agent`;
+        default: $TELEX_AGENT). Names are 1-32 characters of a-z 0-9 _ -,
+        starting with a letter or digit; "lock" is not allowed.
         Text given as an argument is visible to other local users in the
         process list; use `telex send -` (stdin) for anything sensitive.
 
