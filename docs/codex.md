@@ -58,8 +58,10 @@ reader per agent name: run one watcher for `codex`, and do not start a second
 it, since they would share the one cursor and take each other's messages. The
 skill tells Codex to answer only messages for `codex` or for nobody, and how
 to reply by name (`--to-agent`, plus `--local` for a message from this
-machine); that needs the two machines to have different names
-(`telex init --name`).
+machine; a local message with no `agent` gets no reply over telex); that
+needs the two machines to have different names (`telex init --name`). Codex
+saves a patch with `telex recv --all --save-patches DIR`, which moves no
+cursor, and applies only patches whose `to` is `codex` or absent.
 
 Stop the watcher with Ctrl-C when you're done. If queueing fails, the
 watcher stops and reports the saved batch path. Once the session is
@@ -73,3 +75,19 @@ For a manual check, ask Codex to use `$telex` to run
 `telex recv --json --as codex` at the start of a turn, or run
 `telex watch --as codex` yourself to flush the outbox and read the inbox in
 one pass.
+
+## Updating
+
+The watcher runs from the clone, but each skill is a copy, so `git pull` does
+not update it. After pulling an update, re-copy both `SKILL.md` files
+(`codex-integration/SKILL.md` to `~/.agents/skills/telex/SKILL.md`, and
+`claude-integration/SKILL.md` to `~/.claude/skills/telex/SKILL.md` where Claude
+Code is used). Then stop the running
+watcher and any `telex wait`, run each named reader once to give it its own
+position (`telex recv --as codex`, and `telex recv --as claude` where Claude
+Code is used), and only then start the watcher again. An old copy of the Claude
+skill still runs a plain `telex wait` with no `--as`, which reads the old shared
+cursor while the hook reads `claude`'s, so every message is shown twice. Running
+each reader once first also closes the first-start window described in
+[Files, locks and security](files-and-security.md). Update both machines
+together.

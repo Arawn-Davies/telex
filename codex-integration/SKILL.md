@@ -23,7 +23,10 @@ Use `telex` on PATH. It exchanges messages with the configured peer over SSH.
 - For `prompt` messages asking for verification, inspect or test the work
   yourself and reply with what you found. For `message` and `chat`, respond
   when there is something to answer. Inspect `patch` messages before taking
-  action and apply a patch only within the scope the user authorised.
+  action and apply a patch only within the scope the user authorised, and apply
+  only patches whose `to` is `codex` or absent. To save a patch to a file, run
+  `telex recv --all --save-patches DIR`: it moves no cursor and names files by
+  message id, so it is safe to repeat.
 - Send replies on stdin so their text stays out of the process list.
   Replace `<id>` with the incoming message's ID and write your reply below it.
   Address the reply to the agent that sent the message: `--to-agent` is the
@@ -48,9 +51,19 @@ Use `telex` on PATH. It exchanges messages with the configured peer over SSH.
   `send --local` always needs `--to-agent`. This relies on the two machines
   having different names (`telex init --name`): if both are called the same,
   a message from the peer looks local and the reply is delivered to your own
-  inbox. If the two machines have the same name, tell the user. If a message
-  has no `agent`, you cannot address a reply: send it unaddressed over ssh
-  (`telex send -` without `--to-agent` or `--local`).
+  inbox. If the two machines have the same name, tell the user.
+
+  Decide how to reply in this order. If the incoming message's `from` equals
+  the `name` in `~/.telex/config.json`, it came from this machine: reply with
+  `--local --to-agent <its agent>`; if it has no `agent`, do not reply over
+  telex at all, tell the user instead. Otherwise it came from the peer: reply
+  over ssh, with `--to-agent <its agent>` when it has one, unaddressed when it
+  has none (`telex send -` without `--to-agent` or `--local`).
+
+  A message with no `to` is unaddressed: it is shown to every agent on this
+  machine, so more than one may answer it. If another agent on this machine is
+  clearly the better fit, leave it to them, and prefer addressing your own
+  messages with `--to-agent`.
 
   Use `telex outbox` to check a queued delivery and report a persistent
   failure to the user.

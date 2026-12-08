@@ -3281,15 +3281,30 @@ ok "[reader] pin: and left state.codex at the legacy value" test "$(cat "$T/rdT/
 # a busy state.lock: wait still times out on time, and pins once the lock is free
 fresh_machine rdU >/dev/null
 tx rdU init --peer user@host --name rdu >/dev/null 2>&1
-ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 8' "$T/rdU/state.lock" "$T/rd.u.held" &
+# the holder keeps the lock until the test creates the gate file (after wait has exited),
+# so nothing depends on how long wait takes; its own 120 s deadline only stops a leaked one
+ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT); f.flock(File::LOCK_EX); File.write(ARGV[1], "held")
+  i = 0; (sleep 0.05; i += 1) until File.exist?(ARGV[2]) || i > 2400
+  File.write(ARGV[3], "released") if File.exist?(ARGV[2])' "$T/rdU/state.lock" "$T/rd.u.held" "$T/rd.u.gate" "$T/rd.u.released" &
 rd_holder=$!
 wait_for "$T/rd.u.held" held
-rd_start=$SECONDS
-tx rdU wait --as codex --timeout 1 >/dev/null 2>&1; rd_rc=$?
+# wait runs in the background and is polled with a deadline: if it queued for the lock it
+# would still be running at the deadline, and the gate is opened so nothing leaks
+tx rdU wait --as codex --timeout 1 >/dev/null 2>&1 &
+rd_w=$!
+rd_i=0; rd_hung=0
+while kill -0 "$rd_w" 2>/dev/null; do
+  rd_i=$((rd_i + 1))
+  if [ "$rd_i" -gt 600 ]; then rd_hung=1; : >"$T/rd.u.gate"; break; fi
+  sleep 0.1
+done
+wait "$rd_w"; rd_rc=$?
 ok "[reader] pin: wait --as codex times out, exit 2, with state.lock held" test "$rd_rc" = "2"
-ok "[reader] pin: without waiting for the lock" test "$((SECONDS - rd_start))" -lt 5
+ok "[reader] pin: without waiting for the lock" test "$rd_hung" = "0"
 ok "[reader] pin: and pinned nothing meanwhile" test ! -e "$T/rdU/state.codex"
-kill "$rd_holder" 2>/dev/null; wait "$rd_holder" 2>/dev/null
+: >"$T/rd.u.gate"
+wait "$rd_holder" 2>/dev/null
+ok "[reader] pin: the holder kept the lock until the test released it" test -e "$T/rd.u.released"
 tx rdU wait --as codex --timeout 1 >/dev/null 2>&1
 ok "[reader] pin: a later wait pins" test -e "$T/rdU/state.codex"
 rd_in rdU u1 codex
@@ -3697,7 +3712,16 @@ tx cmR recv --as one >/dev/null 2>&1; tx cmR recv --as two >/dev/null 2>&1
 : >"$T/cmR.one"; : >"$T/cmR.two"
 cm_pids=()
 for w in 1 2 3 4; do
-  ( for i in 1 2 3 4 5 6 7 8 9 10 11 12; do printf '{"id":"w%s-%s","body":"x"}' "$w" "$i" | tx cmR ingest >/dev/null 2>&1; done ) &
+  # the last ingest of every writer waits for the marker the compaction loop writes after
+  # its second round (60 s deadline, only for a loop that never gets there), so at least
+  # two rounds always run while the writers are still live
+  ( for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      if [ "$i" = 12 ]; then
+        cm_w=0; while [ ! -e "$T/cmR.round2" ] && [ "$cm_w" -lt 600 ]; do sleep 0.1; cm_w=$((cm_w + 1)); done
+        [ -e "$T/cmR.round2" ] && : >"$T/cmR.after.$w"
+      fi
+      printf '{"id":"w%s-%s","body":"x"}' "$w" "$i" | tx cmR ingest >/dev/null 2>&1
+    done ) &
   cm_pids+=($!)
 done
 cm_alive() { local wp; for wp in "${cm_pids[@]}"; do kill -0 "$wp" 2>/dev/null && return 0; done; return 1; }
@@ -3708,11 +3732,14 @@ while cm_alive && [ "$cm_rounds" -lt 400 ]; do
   tx cmR recv --json --as two >>"$T/cmR.two" 2>/dev/null
   tx cmR compact --keep 0 >/dev/null 2>&1
   cm_rounds=$((cm_rounds + 1))
+  [ "$cm_rounds" -eq 2 ] && : >"$T/cmR.round2"
 done
 wait
 tx cmR recv --json --as one >>"$T/cmR.one" 2>/dev/null
 tx cmR recv --json --as two >>"$T/cmR.two" 2>/dev/null
 ok "[compact] compact ran while ingests were in flight" test "$cm_rounds" -ge 2
+ok "[compact] the compaction loop wrote its marker after round 2" test -e "$T/cmR.round2"
+ok "[compact] every writer's last ingest came after that marker" test "$(ls "$T"/cmR.after.* 2>/dev/null | wc -l | tr -d ' ')" = "4"
 for cm_who in one two; do
   cm_missing="$(ruby -Eutf-8 -rjson -e 'want = (1..4).flat_map { |w| (1..12).map { |i| "w#{w}-#{i}" } }
     have = File.readlines(ARGV[0]).map { |l| JSON.parse(l)["id"] }
@@ -3859,21 +3886,46 @@ ok "[integration] hook created state.claude" test -f "$T/hnA/state.claude"
 ok "[integration] hook left the legacy state alone" test ! -s "$T/hnA/state"
 test -z "$(hn_hook hnA)"; ok "[integration] hook shows nothing the second time" test $? -eq 0
 
+# the hook always reads as claude: an inherited TELEX_AGENT changes nothing, and an
+# invalid one (which makes plain telex commands die) does not make the hook fail
 hn_seed hnB
 hn_ctx="$(hn_hook hnB TELEX_AGENT=codex)"
-ok "[integration] TELEX_AGENT=codex: hook shows codex's mail" grep -q 'body x1' <<<"$hn_ctx"
-fails "[integration] TELEX_AGENT=codex: hook does not show claude's mail" grep -q 'body c1' <<<"$hn_ctx"
-ok "[integration] TELEX_AGENT=codex: hook created state.codex" test -f "$T/hnB/state.codex"
-fails "[integration] TELEX_AGENT=codex: hook did not create state.claude" test -f "$T/hnB/state.claude"
+ok "[integration] TELEX_AGENT=codex: hook still reads as claude" grep -q 'body c1' <<<"$hn_ctx"
+fails "[integration] TELEX_AGENT=codex: hook does not show codex's mail" grep -q 'body x1' <<<"$hn_ctx"
+ok "[integration] TELEX_AGENT=codex: hook created state.claude" test -f "$T/hnB/state.claude"
+fails "[integration] TELEX_AGENT=codex: hook did not create state.codex" test -f "$T/hnB/state.codex"
+ok "[integration] TELEX_AGENT=codex: codex's mail is still unread for codex" test "$(tx hnB recv --json --as codex 2>/dev/null | grep -c .)" = "2"
 
 hn_seed hnC
 hn_ctx="$(hn_hook hnC 'TELEX_AGENT=Bad!')"
 ok "[integration] TELEX_AGENT='Bad!': hook reads as claude" grep -q 'body c1' <<<"$hn_ctx"
 ok "[integration] TELEX_AGENT='Bad!': hook created state.claude" test -f "$T/hnC/state.claude"
+ok "[integration] TELEX_AGENT='Bad!': hook does not report a failure" grep -q 'You have 2 new telex message' <<<"$hn_ctx"
 hn_seed hnD
 hn_ctx="$(hn_hook hnD TELEX_AGENT=lock)"
 ok "[integration] TELEX_AGENT=lock: hook reads as claude" grep -q 'body c1' <<<"$hn_ctx"
 ok "[integration] TELEX_AGENT=lock: hook created state.claude" test -f "$T/hnD/state.claude"
+
+# a patch: the hook points at the reader-neutral way to save it
+fresh_machine hnE >/dev/null
+tx hnE init --peer user@host --name hne >/dev/null 2>&1
+ruby -Eutf-8 -rjson -e 'File.write(ARGV[0], JSON.generate("id" => "pt1", "from" => "peer", "at" => "t", "type" => "patch", "to" => "claude", "body" => "diff --git a/x b/x\n+l\n"))' "$T/pt1.json"
+ingest_in hnE "$T/pt1.json" >/dev/null 2>&1
+hn_ctx="$(hn_hook hnE)"
+hn_flat="$(tr -s ' \n' ' ' <<<"$hn_ctx")"
+ok "[integration] hook tells the agent to save patches with recv --all --save-patches" grep -qF 'telex recv --all --save-patches' <<<"$hn_flat"
+fails "[integration] hook no longer points at the unnamed recv --save-patches" grep -qF 'telex recv --save-patches' <<<"$hn_flat"
+ok "[integration] hook says to apply only patches for claude or for nobody" grep -qF 'only patches whose `to` is `claude` or absent' <<<"$hn_flat"
+# and that command saves the patch without creating or moving any cursor
+mkdir -p "$T/hnE.out"
+ls "$T/hnE" | sort >"$T/hnE.before"; hn_state_before="$(cat "$T/hnE/state" 2>/dev/null)"
+tx hnE recv --all --save-patches "$T/hnE.out" >/dev/null 2>&1; hn_rc=$?
+ok "[integration] recv --all --save-patches exits 0" test "$hn_rc" = "0"
+ok "[integration] and saves the patch by message id" test -s "$T/hnE.out/pt1.patch"
+ok "[integration] and creates no file in the telex home" test "$(ls "$T/hnE" | sort)" = "$(cat "$T/hnE.before")"
+ok "[integration] and leaves the legacy cursor alone" test "$(cat "$T/hnE/state" 2>/dev/null)" = "$hn_state_before"
+tx hnE recv --all --save-patches "$T/hnE.out" >/dev/null 2>&1
+ok "[integration] and is safe to repeat" test "$(ls "$T/hnE.out" | wc -l | tr -d ' ')" = "1"
 
 # the watcher
 ok "[integration] telex-wake.rb waits as codex" grep -qF '"wait", "--json", "--as", "codex"' "$ROOT/codex-integration/telex-wake.rb"
@@ -3883,7 +3935,9 @@ ok "[integration] telex-wake.rb passes ruby -c" ruby -c "$ROOT/codex-integration
 CSK="$ROOT/claude-integration/SKILL.md"; XSK="$ROOT/codex-integration/SKILL.md"
 ok "[integration] Claude skill runs wait as claude" grep -qF 'telex wait --json --as claude' "$CSK"
 ok "[integration] Claude skill runs recv as claude" grep -qF 'telex recv --json --as claude' "$CSK"
-fails "[integration] Claude skill has no unnamed wait --json" grep -qx 'telex wait --json' <(grep -oE 'telex wait --json( --as claude)?' "$CSK")
+for nw in "$CSK" "$ROOT/CLAUDE.md" "$ROOT/docs/claude-code.md" "$ROOT/docs/codex.md"; do
+  fails "[integration] $(basename "$nw") never gives an unnamed wait --json as the instruction" grep -qxF 'telex wait --json' <(grep -oE 'telex wait --json( --as [a-z0-9_-]+)?' "$nw")
+done
 ok "[integration] Codex skill runs recv as codex" grep -qF 'telex recv --json --as codex' "$XSK"
 ok "[integration] Codex skill says one reader per agent name" grep -qF 'one reader per agent name' "$XSK"
 fails "[integration] Codex skill no longer says one inbox reader at a time" grep -q 'one inbox reader at a time' "$XSK"
@@ -3895,7 +3949,18 @@ for sk in "$CSK" "$XSK"; do
   ok "[integration] $n skill: the two machines need different names" grep -qF 'different names' <<<"$flat"
   ok "[integration] $n skill: answer only mail for you or for nobody" grep -qF 'addressed to another agent' <<<"$flat"
   ok "[integration] $n skill: send --local always needs --to-agent" grep -qF -- '`send --local` always needs `--to-agent`' <<<"$flat"
-  ok "[integration] $n skill: a message with no agent is answered unaddressed over ssh" grep -qF 'no `agent`' <<<"$flat"
+  ok "[integration] $n skill: the reply rule covers a message with no agent" grep -qF 'no `agent`' <<<"$flat"
+  ok "[integration] $n skill: from equal to this machine's name came from this machine" grep -qF 'came from this machine: reply with `--local --to-agent' <<<"$flat"
+  ok "[integration] $n skill: a local message with no agent gets no telex reply" grep -qF 'do not reply over telex at all, tell the user instead' <<<"$flat"
+  ok "[integration] $n skill: otherwise it came from the peer, replied over ssh" grep -qF 'Otherwise it came from the peer: reply over ssh' <<<"$flat"
+  ok "[integration] $n skill: from the peer with no agent is replied to unaddressed" grep -qF 'unaddressed when it has none' <<<"$flat"
+  ok "[integration] $n skill: unaddressed mail is shown to every agent" grep -qF 'is shown to every agent on this machine' <<<"$flat"
+  ok "[integration] $n skill: prefer addressing your own messages" grep -qF 'prefer addressing your own messages with `--to-agent`' <<<"$flat"
+  fails "[integration] $n skill: no unconditional unaddressed reply for a message with no agent" grep -qF 'you cannot address a reply' <<<"$flat"
+  ok "[integration] $n skill: patches are saved with recv --all --save-patches" grep -qF 'telex recv --all --save-patches' <<<"$flat"
+  ok "[integration] $n skill: that command moves no cursor and is safe to repeat" grep -qF 'moves no cursor' <<<"$flat"
+  ok "[integration] $n skill: apply only patches for you or for nobody" grep -qF 'only patches whose `to` is' <<<"$flat"
+  fails "[integration] $n skill: no unnamed recv --save-patches" grep -qE 'telex recv --save-patches' <<<"$flat"
 done
 
 # the docs
@@ -3916,6 +3981,44 @@ ok "[integration] Codex doc says one watcher per agent name" grep -qF 'one reade
 ok "[integration] README command table lists --to-agent" grep -q '^| `telex send --to-agent' "$ROOT/README.md"
 ok "[integration] README command table lists --local" grep -q '^| `telex send --local' "$ROOT/README.md"
 ok "[integration] CLAUDE.md step 7 names the reader" grep -qF -- '--as claude' "$ROOT/CLAUDE.md"
+
+# the final-review fixes: hook reader, upgrade note, safe compact, limits, reserved names
+flatf() { tr -s ' \n' ' ' <"$1"; }
+f_cc="$(flatf "$ROOT/docs/claude-code.md")"; f_cx="$(flatf "$ROOT/docs/codex.md")"
+f_cl="$(flatf "$ROOT/CLAUDE.md")"; f_tr="$(flatf "$ROOT/docs/troubleshooting.md")"
+f_us="$(flatf "$ROOT/docs/usage.md")"; f_dl="$(flatf "$ROOT/docs/delivery.md")"
+ok "[integration] Claude doc says the hook always reads as claude" grep -qF 'always reads as `claude`' <<<"$f_cc"
+fails "[integration] Claude doc no longer says the hook follows TELEX_AGENT" grep -qF 'The name comes from the environment variable' <<<"$f_cc"
+ok "[integration] Claude doc says the hook ignores TELEX_AGENT" grep -qF 'ignores `TELEX_AGENT`' <<<"$f_cc"
+fails "[integration] CLAUDE.md no longer says the hook follows TELEX_AGENT" grep -qF 'takes another name from the `TELEX_AGENT`' <<<"$f_cl"
+ok "[integration] CLAUDE.md says the hook always reads as claude" grep -qF 'always reads as `claude`' <<<"$f_cl"
+ok "[integration] CLAUDE.md step 8 names the reader of wait" grep -qF 'keep `telex wait --json --as claude` running' <<<"$f_cl"
+ok "[integration] hook source passes --as claude and has no TELEX_AGENT reader" grep -qF '"--as", "claude"' "$ROOT/bin/telex_hook.py"
+fails "[integration] hook source no longer reads the reader name from TELEX_AGENT" grep -qF 'environ.get("TELEX_AGENT"' "$ROOT/bin/telex_hook.py"
+for upg in "CLAUDE.md claude" "docs/claude-code.md claude" "docs/codex.md codex"; do
+  set -- $upg; uf="$1"; ur="$2"; utext="$(flatf "$ROOT/$uf")"
+  ok "[integration] $uf upgrade note: each skill is a copy" grep -qF 'each skill is a copy' <<<"$utext"
+  ok "[integration] $uf upgrade note: re-copy SKILL.md after pulling" grep -qF 'After pulling an update, re-copy' <<<"$utext"
+  ok "[integration] $uf upgrade note: run $ur once before starting wait again" grep -qF "telex recv --as $ur" <<<"$utext"
+  ok "[integration] $uf upgrade note: an old copy shows every message twice" grep -qF 'shown twice' <<<"$utext"
+done
+ok "[integration] troubleshooting has the shows-twice entry" grep -qF 'Every message shows twice after updating' <<<"$f_tr"
+ok "[integration] troubleshooting entry says to re-copy the skills" grep -qF 'Re-copy both `SKILL.md` files' <<<"$f_tr"
+ok "[integration] security doc: compact precondition, every agent has read once" grep -qF 'every agent on this machine has read at least once' <<<"$flat_fs"
+ok "[integration] security doc: a plain recv moves where a never-read agent starts" grep -qF 'an agent that has never read will start from' <<<"$flat_fs"
+ok "[integration] security doc names the first-start window" grep -qF 'first-start window' <<<"$flat_fs"
+ok "[integration] security doc: the first-start window ends once state.NAME exists" grep -qF 'before NAME has its own `state.NAME`' <<<"$flat_fs"
+ok "[integration] security doc: wait pins the value state had when wait started" grep -qF 'the value `state` had when `wait` started' <<<"$flat_fs"
+fails "[integration] security doc no longer says wait pins the value at that moment" grep -qF 'holding the value `state` has at that moment' <<<"$flat_fs"
+ok "[integration] security doc reserves state.* names" grep -qF 'Every file named `state.NAME`' <<<"$flat_fs"
+ok "[integration] security doc warns about state.bak" grep -qF 'state.bak' <<<"$flat_fs"
+ok "[integration] usage doc: wait pins the value state had when wait started" grep -qF 'the value `state` had when `wait` started' <<<"$f_us"
+ok "[integration] usage doc: an invalid TELEX_AGENT exits 1" grep -qF 'invalid agent name: ... (TELEX_AGENT)' <<<"$f_us"
+ok "[integration] usage doc: an empty TELEX_AGENT is unset" grep -qF 'an empty value is the same as unset' <<<"$f_us"
+ok "[integration] troubleshooting: invalid TELEX_AGENT" grep -qF 'invalid agent name: ... (TELEX_AGENT)' <<<"$f_tr"
+ok "[integration] usage doc: save patches with recv --all --save-patches" grep -qF 'telex recv --all --save-patches' <<<"$f_us"
+ok "[integration] delivery doc: lock is not allowed and ingest drops it" grep -qF '`lock` is not allowed' <<<"$f_dl"
+ok "[integration] usage doc reply rule: a local message with no agent gets no reply" grep -qF 'do not reply over telex at all' <<<"$f_us"
 }
 
 # ---- runner ----------------------------------------------------------------

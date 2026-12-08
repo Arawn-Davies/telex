@@ -48,6 +48,18 @@
   it. A reader started with `--as NAME` sees only mail for `NAME` or for nobody
   and keeps its own cursor; the unnamed `recv` shows everything under another
   cursor. Check the `to` field in `telex recv --all --json`.
+- **Every message shows twice after updating**: the hook and the watcher run
+  from the clone, but each skill is a copy. Re-copy both `SKILL.md` files, stop
+  any running `telex wait` or Codex watcher, run `telex recv --as claude` (and
+  `telex recv --as codex` where Codex is used) once, then start `wait` or the
+  watcher again. An old skill copy still runs a plain `telex wait` with no `--as`,
+  which reads the old shared cursor while the hook reads `claude`'s. See
+  [Claude Code](claude-code.md#updating).
+- **`invalid agent name: ... (TELEX_AGENT)`**: the environment variable
+  `TELEX_AGENT` holds something that is not a valid agent name, so `telex send`,
+  `recv`, `wait` and `watch` exit 1 with that message. Fix or unset it; an empty
+  value is the same as unset. The Claude Code hook is not affected: it removes
+  `TELEX_AGENT` before it runs telex.
 - **A reply to the peer's message appeared in your own inbox**: you added
   `--local` to a reply to a message from the peer. `--local` is for a message
   from this machine only, which the agent tells apart by `from` equalling this

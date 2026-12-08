@@ -31,21 +31,6 @@ def hook_timeout():
     return value if 0 < value <= 60 else DEFAULT_TIMEOUT
 
 
-AGENT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-
-
-def reader_name():
-    """The agent name this hook reads the inbox as.
-
-    TELEX_AGENT when it is a valid agent name and not "lock" (telex refuses
-    that one), otherwise "claude".
-    """
-    name = os.environ.get("TELEX_AGENT", "")
-    if AGENT_NAME.fullmatch(name) and name != "lock":
-        return name
-    return "claude"
-
-
 def find_telex():
     found = shutil.which("telex")
     if found:
@@ -106,12 +91,15 @@ def main():
         return
 
     env = os.environ.copy()
+    # the hook is the reader "claude" whatever the environment says; a stray or
+    # invalid TELEX_AGENT must not reach telex (an invalid one makes it exit 1)
+    env.pop("TELEX_AGENT", None)
     shims = os.path.expanduser("~/.rbenv/shims")
     env["PATH"] = shims + os.pathsep + env.get("PATH", "")
 
     # bytes, decoded here: text mode would turn a CR inside a line into a line break
     result = subprocess.run(
-        [telex, "recv", "--json", "--as", reader_name()],
+        [telex, "recv", "--json", "--as", "claude"],
         capture_output=True,
         timeout=hook_timeout(), env=env, check=False,
     )
@@ -139,7 +127,7 @@ def main():
         if m.get("type") == "patch":
             # A diff can be huge -- don't dump it into auto-surfaced context.
             # Just flag it's waiting; the agent pulls it out deliberately.
-            return f"(patch attached, {len(body)} bytes -- run `telex recv --save-patches <dir>` to pull it out)"
+            return f"(patch attached, {len(body)} bytes -- run `telex recv --all --save-patches <dir>` to pull it out)"
         if len(body) > 4000:
             return body[:4000] + f"... [truncated, {len(body)} bytes total -- `telex recv --all` for the full text]"
         return body
@@ -161,7 +149,9 @@ def main():
         f"(already marked read by this check):\n" + "\n".join(lines) +
         "\n\nIf a message is type 'prompt', it's asking you to actually do something "
         "(e.g. verify cited evidence) — don't just acknowledge it. If type 'patch', "
-        "pull it out with `telex recv --save-patches <dir>` before applying."
+        "pull it out with `telex recv --all --save-patches <dir>` (it moves no cursor "
+        "and names files by message id, so it is safe to repeat) before applying, and "
+        "apply only patches whose `to` is `claude` or absent."
     )
     print(json.dumps({
         "hookSpecificOutput": {

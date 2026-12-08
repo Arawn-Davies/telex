@@ -1739,8 +1739,9 @@ USAGE = <<~TXT
         them (default 1000), keeps every message some reader has not read,
         and prints "telex compact: removed X, kept Y" (Y counts the read
         messages kept). When the cursors differ, a second line names the
-        reader that held compaction back. A message id older than the kept window is
-        no longer de-duped: a late retry of it would be accepted again.
+        reader that held compaction back. A message id older than the kept
+        window is no longer de-duped: a late retry of it would be accepted
+        again.
 
     telex watch [--as NAME]
         One poll pass for the /loop skill: flushes the outbox (skipped when

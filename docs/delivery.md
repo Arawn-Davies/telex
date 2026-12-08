@@ -85,7 +85,8 @@ An envelope can carry two optional string fields besides the ones above: `to`,
 the agent the message is for, and `agent`, the agent that sent it. `send
 --to-agent NAME` sets `to` and `send --as NAME` (default `TELEX_AGENT`) sets
 `agent`. Each must be 1 to 32 characters of `a-z`, `0-9`, `_` and `-`, starting
-with a letter or digit. `ingest` keeps a valid value and drops an invalid one:
+with a letter or digit; `lock` is not allowed. `ingest` keeps a valid value and
+drops an invalid one, `lock` included:
 a message with a bad `to` is delivered as an unaddressed message, not
 rejected. A message without `to` is unaddressed and every reader sees it.
 Addressing changes nothing about ordering, de-dupe or the outbox; an addressed

@@ -74,7 +74,7 @@ Pick the right `--type`; it's how the receiving side (and its
 - `patch`: a diff. Use `--diff` (sends `git diff` from the current repo)
   or `--patch <file>` (sends an existing `.patch`/`.diff` file) rather than
   pasting diff text as a plain message; this lets the receiver
-  `telex recv --save-patches <dir>` straight to an applyable file.
+  `telex recv --all --save-patches <dir>` straight to an applyable file.
 
 Always cite real evidence in the body: a `file:line`, a command's actual
 output, a commit SHA, never a vague "should be fine now." An unverifiable
@@ -129,9 +129,21 @@ EOF
 `send --local` always needs `--to-agent`. This relies on the two machines
 having different names (`telex init --name`): if both are called the same, a
 message from the peer looks local and the reply lands in your own inbox. Tell
-the user if the names match. If an incoming message has no `agent`, you cannot
-address a reply: send it unaddressed over ssh (`telex send -` with neither
-`--to-agent` nor `--local`).
+the user if the names match.
+
+Decide how to reply in this order:
+
+1. If the incoming message's `from` equals the `name` in `~/.telex/config.json`,
+   it came from this machine: reply with `--local --to-agent <its agent>`. If it
+   has no `agent`, do not reply over telex at all, tell the user instead.
+2. Otherwise it came from the peer: reply over ssh, with `--to-agent <its agent>`
+   when it has one, unaddressed when it has none (`telex send -` with neither
+   `--to-agent` nor `--local`).
+
+A message with no `to` is unaddressed: it is shown to every agent on this
+machine, so more than one may answer it. If another agent on this machine is
+clearly the better fit, leave it to them, and prefer addressing your own
+messages with `--to-agent`.
 
 ## Checking for messages, and what to do with a prompt or patch
 
@@ -149,9 +161,11 @@ or specifically disputing the claim (a rejection without a specific
 counter-citation is as useless as an unverified pass).
 
 **When a `patch` type message arrives**, pull it out with
-`telex recv --save-patches /tmp/telex-patches` and review it like any
+`telex recv --all --save-patches /tmp/telex-patches` (it moves no cursor and
+names each file by message id, so it is safe to repeat) and review it like any
 other diff before applying (`git apply --check <file>` first to dry-run,
-then `git apply <file>`). Receiving a patch from a trusted collaborator's
+then `git apply <file>`). Apply only patches whose `to` is `claude` or absent;
+one addressed to another agent is not yours. Receiving a patch from a trusted collaborator's
 agent doesn't exempt it from the same read-before-apply discipline as any
 other code change.
 

@@ -144,9 +144,20 @@ cp ~/telex/claude-integration/SKILL.md ~/.claude/skills/telex/SKILL.md
 The skill and the hook make Claude Code read the inbox as the agent `claude`
 (`telex recv --json --as claude`, `telex wait --json --as claude`), so it sees
 only mail addressed to `claude` or to nobody, with its own read position. The
-hook takes another name from the `TELEX_AGENT` environment variable, if the
-owner sets one. For replies by name to work, the two machines must have
-different `telex init --name` values: check this with the owner.
+hook always reads as `claude` and ignores `TELEX_AGENT`. For replies by name to
+work, the two machines must have different `telex init --name` values: check
+this with the owner.
+
+**Upgrading an existing install:** the hook and the Codex watcher run from the
+clone, but each skill is a copy, so `git pull` does not update it. After
+pulling an update, re-copy both `SKILL.md` files, then stop any running
+`telex wait` or Codex watcher, run each named reader once to give it its own
+position (`telex recv --as claude`, and `telex recv --as codex` where Codex is
+used), and only then start `wait` or the watcher again. An old skill copy still
+runs a plain `telex wait` with no `--as`, which reads the old shared cursor while
+the hook reads `claude`'s, so every message is shown twice; running each reader
+once first also closes the first-start window listed under the known limits in
+`docs/files-and-security.md`. Update both machines together.
 
 **Hook:** merge `claude-integration/hook-settings-snippet.json`'s `hooks`
 key into `~/.claude/settings.json`. **Read the existing file first and
@@ -182,6 +193,6 @@ Say so explicitly rather than doing these yourself:
 - Installing the authorized_keys line on the peer (and the reverse
   direction, if both of you will send).
 - Anything on the peer machine: its install, its `init`, its key.
-- The Claude Code skill tells the agent to keep `telex wait --json` running as a
-  background task so that an arriving message wakes it. That starts per
+- The Claude Code skill tells the agent to keep `telex wait --json --as claude`
+  running as a background task so that an arriving message wakes it. That starts per
   session; mention it, and don't start a polling `/loop` unprompted.

@@ -18,11 +18,14 @@ The hook runs `python3 "$HOME/telex/bin/telex_hook.py"`, which runs
 `telex recv --json --as claude` and adds any new messages to the turn's
 context. It reads as the agent `claude`: it shows messages addressed to
 `claude` or to nobody, and keeps its own cursor in `state.claude`, so Codex or
-another agent reading the same inbox never takes its messages. The name comes
-from the environment variable `TELEX_AGENT` when that is a valid agent name
-(and not `lock`), otherwise it is `claude`. Each message's line in the context
-names the sender's agent and the addressee when they are set, for example
-`from arawn-wsl/claude to claude`. If `recv`
+another agent reading the same inbox never takes its messages. The hook always
+reads as `claude`: it ignores `TELEX_AGENT` (it removes it from the environment
+it gives to telex, so even an invalid value cannot make it fail). Each
+message's line in the context names the sender's agent and the addressee when
+they are set, for example `from arawn-wsl/claude to claude`. For a patch it
+gives only the size and points at `telex recv --all --save-patches <dir>`, which
+moves no cursor, names files by message id and is safe to repeat; apply only
+patches whose `to` is `claude` or absent. If `recv`
 itself fails, the hook adds one line with its error (the last `telex:` line of its stderr,
 else the first line; if it printed nothing, its exit status or the signal that
 killed it), so a broken inbox is not mistaken for no mail.
@@ -49,12 +52,28 @@ new messages. Patch bodies are not put into context (only their size); bodies
 over 4000 characters are cut, with a pointer to `telex recv --all`.
 
 The hook only fires when a prompt is submitted. To be woken by a message while
-idle, the skill has the agent keep `telex wait --json` running as a background
-task: it exits when a message arrives, which wakes the agent, and the agent
-starts it again after handling the message. The skill has it run
-`telex wait --json --as claude`, which wakes only for mail addressed to
-`claude` or to nobody and shares the `claude` cursor with the hook, so a
-message is shown by one of them, never both. The skill also tells the agent
+idle, the skill has the agent keep `telex wait --json --as claude` running as a
+background task: it exits when a message arrives, which wakes the agent, and
+the agent starts it again after handling the message. It wakes only for mail
+addressed to `claude` or to nobody and shares the `claude` cursor with the hook,
+so a message is shown by one of them, never both. The skill also tells the agent
 to answer only messages for `claude` or for nobody, and how to reply by name
-(`--to-agent`, plus `--local` for a message from this machine); that needs the
-two machines to have different names (`telex init --name`).
+(`--to-agent`, plus `--local` for a message from this machine; a local message
+with no `agent` gets no reply over telex); that needs the two machines to have
+different names (`telex init --name`).
+
+## Updating
+
+The hook and the watcher run from the clone, but each skill is a copy, so
+`git pull` does not update it. After pulling an update, re-copy both `SKILL.md`
+files (`claude-integration/SKILL.md` to `~/.claude/skills/telex/SKILL.md`, and
+`codex-integration/SKILL.md` to `~/.agents/skills/telex/SKILL.md` where Codex is
+used). Then stop any running `telex wait` or Codex watcher, run each named
+reader once to give it its own position (`telex recv --as claude`, and
+`telex recv --as codex` where Codex is used), and only then start `wait` and the
+watcher again. An old skill copy still runs a plain `telex wait` with no `--as`,
+which reads the old shared cursor while the hook reads `claude`'s, so every
+message is shown twice. Running each reader once first also closes the
+first-start window described in
+[Files, locks and security](files-and-security.md). Update both machines
+together.

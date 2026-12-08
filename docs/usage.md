@@ -83,12 +83,20 @@ which receives gives the four pairings:
 | Claude, this machine | Claude on the peer | `telex send --to-agent claude --as claude -` |
 | Codex, this machine | Codex on the peer | `telex send --to-agent codex --as codex -` |
 
-To reply, set `--to-agent` to the incoming message's `agent`, and add
-`--local` when the message came from this machine (its `from` equals this
-machine's configured name) and not when it came from the peer. That only
-works if the two machines have different names (`telex init --name`): with the
-same name on both, a message from the peer looks local. A message with no
-`agent` cannot be replied to by name: reply unaddressed, over ssh.
+To reply, set `--to-agent` to the incoming message's `agent`, and decide
+between the two routes in this order:
+
+1. If its `from` equals this machine's configured name, it came from this
+   machine: reply with `--local --to-agent <its agent>`. If it has no `agent`,
+   do not reply over telex at all, tell the user instead.
+2. Otherwise it came from the peer: reply over ssh, with `--to-agent <its
+   agent>` when it has one, unaddressed when it has none.
+
+This only works if the two machines have different names (`telex init
+--name`): with the same name on both, a message from the peer looks local.
+
+A message with no `to` is shown to every agent on the machine, so more than one
+may answer it: prefer addressing your own messages with `--to-agent`.
 
 Addressing is a convention between cooperating agents, not access control: see
 [Files, locks and security](files-and-security.md).
@@ -121,7 +129,10 @@ telex recv --save-patches DIR       # also write patch messages to DIR/<id>.patc
 ```
 
 `recv --all` never moves the cursor and takes no lock, so it is safe to page
-(`telex recv --all | less`). A plain `recv` holds a lock until its output has
+(`telex recv --all | less`). To save patches without touching any reader's
+position, use `telex recv --all --save-patches DIR`: it creates and moves no
+cursor and names each file by message id, so it is safe to repeat. Apply only
+patches whose `to` is your own agent name or absent. A plain `recv` holds a lock until its output has
 been written and the cursor saved, so other `recv`, `watch` and `compact`
 calls wait for it.
 
@@ -131,7 +142,10 @@ environment variable `TELEX_AGENT`). A named reader is shown the messages whose
 agents on one inbox, say `claude` and `codex`, each see their own mail and the
 unaddressed mail exactly once, in order, whatever the other does. With neither
 `--as` nor `TELEX_AGENT` you are the unnamed reader: you see everything and use
-the plain `state` file, as before.
+the plain `state` file, as before. An invalid `TELEX_AGENT` makes `telex send`,
+`recv`, `wait` and `watch` exit 1 with `invalid agent name: ... (TELEX_AGENT)`;
+an empty value is the same as unset. The Claude Code hook ignores `TELEX_AGENT`
+and always reads as `claude`.
 
 ```
 telex recv --json --as claude
@@ -140,8 +154,8 @@ telex wait --json --as codex
 
 A named reader pins its cursor on first use: its first `recv --as NAME`,
 `watch --as NAME` or `wait --as NAME` creates `state.NAME` holding the value of
-the plain `state` at that moment (0 if there is none), even when nothing is
-shown. From then on that reader is independent of the unnamed one, so history
+the plain `state` at that moment (for `wait`, the value `state` had when `wait`
+started; 0 if there is none), even when nothing is shown. From then on that reader is independent of the unnamed one, so history
 already read is not replayed and a later plain `recv` does not hide its mail.
 `recv --all` never creates or moves a cursor. When only other agents' mail is
 pending, `recv --as NAME` prints `(no new messages)`.
