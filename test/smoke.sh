@@ -3234,12 +3234,66 @@ tx rdF init --peer user@host --name rdf >/dev/null 2>&1
 rd_in rdF f1; rd_in rdF f2; rd_in rdF f3
 tx rdF recv >/dev/null 2>&1
 ok "[reader] first use: --as claude prints nothing past the legacy cursor" test -z "$(tx rdF recv --json --as claude 2>&1)"
-ok "[reader] first use: the read did not create state.claude" test ! -e "$T/rdF/state.claude"
-ok "[reader] first use: another reader also starts there and creates nothing" test -z "$(tx rdF recv --json --as codex 2>&1)" -a ! -e "$T/rdF/state.codex"
+ok "[reader] first use: a read that shows nothing pins state.claude at the legacy value" test "$(cat "$T/rdF/state.claude" 2>/dev/null)" = "3"
+ok "[reader] first use: another reader also starts there and pins its own" test -z "$(tx rdF recv --json --as codex 2>&1)" -a "$(cat "$T/rdF/state.codex" 2>/dev/null)" = "3"
+ok "[reader] first use: the legacy state is unchanged by the pin" test "$(cat "$T/rdF/state")" = "3"
 rd_in rdF f4
 ok "[reader] first use: a later unaddressed message is shown" test "$(rd_read rdF --as claude)" = "f4"
 ok "[reader] first use: state.claude now exists with the count" test "$(cat "$T/rdF/state.claude")" = "4"
 ok "[reader] the legacy cursor is unchanged by a named reader" test "$(cat "$T/rdF/state")" = "3"
+
+# a named reader pins its cursor on first use: later legacy reads do not move it
+fresh_machine rdR >/dev/null
+tx rdR init --peer user@host --name rdr >/dev/null 2>&1
+rd_in rdR m1
+tx rdR recv >/dev/null 2>&1
+ok "[reader] pin: the first named read shows nothing" test -z "$(tx rdR recv --json --as codex 2>&1)"
+ok "[reader] pin: and created state.codex" test "$(cat "$T/rdR/state.codex" 2>/dev/null)" = "1"
+rd_in rdR x1 codex
+tx rdR recv >/dev/null 2>&1
+ok "[reader] pin: a legacy recv in between does not hide codex's mail" test "$(rd_read rdR --as codex)" = "x1"
+ok "[reader] pin: and it is shown once only" test -z "$(rd_read rdR --as codex)"
+fresh_machine rdQ >/dev/null
+tx rdQ init --peer user@host --name rdq >/dev/null 2>&1
+tx rdQ recv --all --as claude >/dev/null 2>&1
+ok "[reader] pin: recv --all --as claude creates no state.claude" test ! -e "$T/rdQ/state.claude"
+
+# the same through wait
+fresh_machine rdS >/dev/null
+tx rdS init --peer user@host --name rds >/dev/null 2>&1
+rd_in rdS m1
+tx rdS recv >/dev/null 2>&1
+tx rdS wait --json --as codex --timeout 30 >"$T/rd.s.out" 2>/dev/null &
+rd_pid=$!
+rd_i=0; while [ ! -e "$T/rdS/state.codex" ] && [ "$rd_i" -lt 100 ]; do sleep 0.1; rd_i=$((rd_i + 1)); done
+ok "[reader] pin: wait --as codex creates state.codex at start-up" test "$(cat "$T/rdS/state.codex" 2>/dev/null)" = "1"
+rd_in rdS x1 codex
+tx rdS recv >/dev/null 2>&1
+wait "$rd_pid"; rd_rc=$?
+ok "[reader] pin: wait returns 0 although a legacy recv read the message" test "$rd_rc" = "0"
+ok "[reader] pin: and shows codex's message" test "$(rd_ids "$T/rd.s.out")" = "x1"
+fresh_machine rdT >/dev/null
+tx rdT init --peer user@host --name rdt >/dev/null 2>&1
+tx rdT wait --as codex --timeout 1 >/dev/null 2>&1; rd_rc=$?
+ok "[reader] pin: wait --as codex on a quiet home exits 2" test "$rd_rc" = "2"
+ok "[reader] pin: and left state.codex at the legacy value" test "$(cat "$T/rdT/state.codex" 2>/dev/null)" = "0"
+
+# a busy state.lock: wait still times out on time, and pins once the lock is free
+fresh_machine rdU >/dev/null
+tx rdU init --peer user@host --name rdu >/dev/null 2>&1
+ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 8' "$T/rdU/state.lock" "$T/rd.u.held" &
+rd_holder=$!
+wait_for "$T/rd.u.held" held
+rd_start=$SECONDS
+tx rdU wait --as codex --timeout 1 >/dev/null 2>&1; rd_rc=$?
+ok "[reader] pin: wait --as codex times out, exit 2, with state.lock held" test "$rd_rc" = "2"
+ok "[reader] pin: without waiting for the lock" test "$((SECONDS - rd_start))" -lt 5
+ok "[reader] pin: and pinned nothing meanwhile" test ! -e "$T/rdU/state.codex"
+kill "$rd_holder" 2>/dev/null; wait "$rd_holder" 2>/dev/null
+tx rdU wait --as codex --timeout 1 >/dev/null 2>&1
+ok "[reader] pin: a later wait pins" test -e "$T/rdU/state.codex"
+rd_in rdU u1 codex
+ok "[reader] pin: and works" test "$(rd_ids <(tx rdU wait --json --as codex --timeout 5 2>/dev/null))" = "u1"
 
 # only mail for another agent: recv says so, wait does not wake
 fresh_machine rdB >/dev/null

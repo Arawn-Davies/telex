@@ -1029,6 +1029,24 @@ rescue SystemCallError => e
   die "cannot use #{state_file(reader)}: #{e.message}"
 end
 
+# Whether the reader's cursor file exists (an entry of any kind counts).
+def cursor_file?(reader)
+  File.lstat(state_file(reader))
+  true
+rescue Errno::ENOENT
+  false
+end
+
+# First use of a named reader: its cursor is a snapshot of the legacy cursor
+# taken once, not a pointer that goes on following it, so it is written now
+# even when nothing is shown. The caller holds state.lock.
+def pin_cursor(reader)
+  return if cursor_file?(reader)
+
+  count = read_inbox_lines_or_die.length
+  cursor_set(effective_cursor(cursor_get, count), reader)
+end
+
 # Whether READER is meant to see ENVELOPE: the legacy reader (nil) sees all;
 # a named reader sees what is unaddressed, addressed to it, or addressed to
 # something that is not a valid agent name (a hand-written or damaged `to`).
@@ -1172,12 +1190,13 @@ def recv_print(show_all, as_json, save_dir, reader: nil, announce_empty: true)
   lines = read_inbox_lines_or_die
   start = 0
   unless show_all
+    pinning = reader && !cursor_file?(reader)
     cursor = cursor_get(reader)
     # A cursor beyond the complete lines is not trusted (see effective_cursor):
     # recv starts from 0, and the cursor is written after what it shows.
     start = effective_cursor(cursor, lines.length)
     # repaired before any empty return, or what arrives later would be hidden
-    cursor_set(start, reader) if start != cursor
+    cursor_set(start, reader) if start != cursor || pinning
   end
   new_lines = lines[start..] || []
 
@@ -1277,7 +1296,22 @@ def cmd_wait(args)
   clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
   deadline = timeout && clock.call + timeout
   seen = :unchecked
+  pinned = reader.nil?
   loop do
+    # A named reader's first cursor write, taken without queueing for state.lock
+    # like the rest of wait; until it succeeds the fallback read is used.
+    unless pinned
+      lock, got = open_lock(STATE_LOCK, File::LOCK_EX | File::LOCK_NB)
+      begin
+        if got
+          pin_cursor(reader)
+          pinned = true
+          seen = :unchecked
+        end
+      ensure
+        lock.close
+      end
+    end
     signature = inbox_signature
     # The inbox is read (and state.lock taken) only when the file changed.
     if signature != seen && unread_in_inbox?(reader)
