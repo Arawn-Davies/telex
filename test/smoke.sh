@@ -582,8 +582,8 @@ ARGV.each do |file|
     end
   end
 end
-' "$(tx a help)" "$ROOT/codex-integration/SKILL.md" "$ROOT/docs/codex.md" 2>&1)"
-ok "Codex integration docs only use telex options listed in help" test -z "$codex_docs_options"
+' "$(tx a help)" "$ROOT/README.md" "$ROOT"/docs/*.md "$ROOT/claude-integration/SKILL.md" "$ROOT/codex-integration/SKILL.md" "$ROOT/CLAUDE.md" 2>&1)"
+ok "README, docs, both skills and CLAUDE.md only use telex options listed in help" test -z "$codex_docs_options"
 [ -n "$codex_docs_options" ] && printf '     unknown: %s\n' "$codex_docs_options"
 [ -n "$docs_cmds" ] && echo "$docs_cmds" | sed 's/^/     unknown: /'
 }
@@ -3822,12 +3822,108 @@ lc_help="$(tx lcA help 2>&1)"
 ok "[local] help lists --local" grep -q -- '--local' <<<"$lc_help"
 }
 
+part_p36() {
+# ---- agent addressing: the hook, both skills, the Codex watcher and the docs
+# hn_in MACHINE ID [TO] [AGENT]: ingest an envelope with body "body ID"
+hn_in() {
+  ruby -Eutf-8 -rjson -e 'h = { "id" => ARGV[0], "from" => "peer", "at" => "t", "type" => "message", "body" => "body #{ARGV[0]}" }
+    h["to"] = ARGV[1] unless ARGV[1].to_s.empty?
+    h["agent"] = ARGV[2] unless ARGV[2].to_s.empty?
+    File.write(ARGV[3], JSON.generate(h))' "$2" "${3:-}" "${4:-}" "$T/$2.json"
+  ingest_in "$1" "$T/$2.json" >/dev/null 2>&1
+}
+# hn_hook MACHINE [ENV=VALUE]...: run the hook for MACHINE, print its additionalContext
+hn_hook() {
+  local m="$1"; shift
+  echo '{}' | env TELEX_HOOK_TIMEOUT=30 TELEX_HOME="$T/$m" PATH="$ROOT/bin:$PATH" "$@" python3 "$ROOT/bin/telex_hook.py" |
+    python3 -c 'import json,sys
+d = sys.stdin.read()
+print(json.loads(d)["hookSpecificOutput"]["additionalContext"] if d.strip() else "")'
+}
+hn_seed() {
+  fresh_machine "$1" >/dev/null
+  tx "$1" init --peer user@host --name "$1" >/dev/null 2>&1
+  hn_in "$1" u1; hn_in "$1" c1 claude codex; hn_in "$1" x1 codex claude
+}
+
+hn_seed hnA
+hn_ctx="$(hn_hook hnA)"
+ok "[integration] hook shows unaddressed mail" grep -q 'body u1' <<<"$hn_ctx"
+ok "[integration] hook shows mail addressed to claude" grep -q 'body c1' <<<"$hn_ctx"
+fails "[integration] hook does not show mail addressed to codex" grep -q 'body x1' <<<"$hn_ctx"
+ok "[integration] hook counts only what it shows" grep -q 'You have 2 new telex message' <<<"$hn_ctx"
+ok "[integration] hook line names the sender's agent and the addressee" grep -q 'from peer/codex to claude' <<<"$hn_ctx"
+ok "[integration] hook line for unaddressed mail has neither" grep -qE 'from peer at t: body u1' <<<"$hn_ctx"
+ok "[integration] hook left codex's mail for codex" test "$(tx hnA recv --json --as codex 2>/dev/null | grep -c .)" = "2"
+ok "[integration] hook created state.claude" test -f "$T/hnA/state.claude"
+ok "[integration] hook left the legacy state alone" test ! -s "$T/hnA/state"
+test -z "$(hn_hook hnA)"; ok "[integration] hook shows nothing the second time" test $? -eq 0
+
+hn_seed hnB
+hn_ctx="$(hn_hook hnB TELEX_AGENT=codex)"
+ok "[integration] TELEX_AGENT=codex: hook shows codex's mail" grep -q 'body x1' <<<"$hn_ctx"
+fails "[integration] TELEX_AGENT=codex: hook does not show claude's mail" grep -q 'body c1' <<<"$hn_ctx"
+ok "[integration] TELEX_AGENT=codex: hook created state.codex" test -f "$T/hnB/state.codex"
+fails "[integration] TELEX_AGENT=codex: hook did not create state.claude" test -f "$T/hnB/state.claude"
+
+hn_seed hnC
+hn_ctx="$(hn_hook hnC 'TELEX_AGENT=Bad!')"
+ok "[integration] TELEX_AGENT='Bad!': hook reads as claude" grep -q 'body c1' <<<"$hn_ctx"
+ok "[integration] TELEX_AGENT='Bad!': hook created state.claude" test -f "$T/hnC/state.claude"
+hn_seed hnD
+hn_ctx="$(hn_hook hnD TELEX_AGENT=lock)"
+ok "[integration] TELEX_AGENT=lock: hook reads as claude" grep -q 'body c1' <<<"$hn_ctx"
+ok "[integration] TELEX_AGENT=lock: hook created state.claude" test -f "$T/hnD/state.claude"
+
+# the watcher
+ok "[integration] telex-wake.rb waits as codex" grep -qF '"wait", "--json", "--as", "codex"' "$ROOT/codex-integration/telex-wake.rb"
+ok "[integration] telex-wake.rb passes ruby -c" ruby -c "$ROOT/codex-integration/telex-wake.rb"
+
+# the skills
+CSK="$ROOT/claude-integration/SKILL.md"; XSK="$ROOT/codex-integration/SKILL.md"
+ok "[integration] Claude skill runs wait as claude" grep -qF 'telex wait --json --as claude' "$CSK"
+ok "[integration] Claude skill runs recv as claude" grep -qF 'telex recv --json --as claude' "$CSK"
+fails "[integration] Claude skill has no unnamed wait --json" grep -qx 'telex wait --json' <(grep -oE 'telex wait --json( --as claude)?' "$CSK")
+ok "[integration] Codex skill runs recv as codex" grep -qF 'telex recv --json --as codex' "$XSK"
+ok "[integration] Codex skill says one reader per agent name" grep -qF 'one reader per agent name' "$XSK"
+fails "[integration] Codex skill no longer says one inbox reader at a time" grep -q 'one inbox reader at a time' "$XSK"
+for sk in "$CSK" "$XSK"; do
+  n="$(basename "$(dirname "$sk")")"
+  flat="$(tr -s ' \n' ' ' <"$sk")"
+  ok "[integration] $n skill has the --to-agent reply rule" grep -qF -- '--to-agent' <<<"$flat"
+  ok "[integration] $n skill: --local when the message came from this machine" grep -qF -- '--local' <<<"$flat"
+  ok "[integration] $n skill: the two machines need different names" grep -qF 'different names' <<<"$flat"
+  ok "[integration] $n skill: answer only mail for you or for nobody" grep -qF 'addressed to another agent' <<<"$flat"
+  ok "[integration] $n skill: send --local always needs --to-agent" grep -qF -- '`send --local` always needs `--to-agent`' <<<"$flat"
+  ok "[integration] $n skill: a message with no agent is answered unaddressed over ssh" grep -qF 'no `agent`' <<<"$flat"
+done
+
+# the docs
+FS="$ROOT/docs/files-and-security.md"; flat_fs="$(tr -s ' \n' ' ' <"$FS")"
+ok "[integration] files table lists state.NAME" grep -q '^| `~/.telex/state.NAME`' "$FS"
+ok "[integration] security doc says addressing is not access control" grep -qF 'not access control' <<<"$flat_fs"
+ok "[integration] security doc says addressing is not a lock" grep -qF 'not a lock' <<<"$flat_fs"
+ok "[integration] security doc names the held back line" grep -qF 'held back by' <<<"$flat_fs"
+ok "[integration] security doc says not to delete the state file" grep -qF 'Do not delete the `state` file' <<<"$flat_fs"
+ok "[integration] security doc says a reader that never ran has no cursor" grep -qF 'has never run' <<<"$flat_fs"
+ok "[integration] security doc names the wait-start race" grep -qF 'first `wait`' <<<"$flat_fs"
+ok "[integration] usage doc documents TELEX_AGENT" grep -qF 'TELEX_AGENT' "$ROOT/docs/usage.md"
+ok "[integration] usage doc says lock is not an agent name" grep -qF '`lock`' "$ROOT/docs/usage.md"
+ok "[integration] delivery doc says older peers drop to and agent" grep -qF 'unaddressed' <(tr -s ' \n' ' ' <"$ROOT/docs/delivery.md")
+ok "[integration] delivery doc describes --local" grep -qF -- '--local' "$ROOT/docs/delivery.md"
+ok "[integration] Claude doc says the hook reads as claude" grep -qF 'recv --json --as' "$ROOT/docs/claude-code.md"
+ok "[integration] Codex doc says one watcher per agent name" grep -qF 'one reader per agent name' <(tr -s ' \n' ' ' <"$ROOT/docs/codex.md")
+ok "[integration] README command table lists --to-agent" grep -q '^| `telex send --to-agent' "$ROOT/README.md"
+ok "[integration] README command table lists --local" grep -q '^| `telex send --local' "$ROOT/README.md"
+ok "[integration] CLAUDE.md step 7 names the reader" grep -qF -- '--as claude' "$ROOT/CLAUDE.md"
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33 p34 p35"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33 p34 p35 p36"
 # parts that take longest start first
 SLOW_FIRST="p21 p02 p24 p17 p22 p15 p19 p28 p29 p30 p25 p26 p27 p13 p10"
 

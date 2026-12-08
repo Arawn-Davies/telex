@@ -22,7 +22,7 @@ File.open(File.join(spool, ".telex-wake.lock"), File::RDWR | File::CREAT, 0o600)
     batch = Tempfile.create(["telex-", ".jsonl"], spool)
     path = batch.path
     begin
-      received = system("telex", "wait", "--json", out: batch)
+      received = system("telex", "wait", "--json", "--as", "codex", out: batch)
     ensure
       batch.close
       File.unlink(path) if File.zero?(path)

@@ -31,6 +31,21 @@ def hook_timeout():
     return value if 0 < value <= 60 else DEFAULT_TIMEOUT
 
 
+AGENT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+
+
+def reader_name():
+    """The agent name this hook reads the inbox as.
+
+    TELEX_AGENT when it is a valid agent name and not "lock" (telex refuses
+    that one), otherwise "claude".
+    """
+    name = os.environ.get("TELEX_AGENT", "")
+    if AGENT_NAME.fullmatch(name) and name != "lock":
+        return name
+    return "claude"
+
+
 def find_telex():
     found = shutil.which("telex")
     if found:
@@ -96,7 +111,7 @@ def main():
 
     # bytes, decoded here: text mode would turn a CR inside a line into a line break
     result = subprocess.run(
-        [telex, "recv", "--json"],
+        [telex, "recv", "--json", "--as", reader_name()],
         capture_output=True,
         timeout=hook_timeout(), env=env, check=False,
     )
@@ -129,8 +144,15 @@ def main():
             return body[:4000] + f"... [truncated, {len(body)} bytes total -- `telex recv --all` for the full text]"
         return body
 
+    def render_route(m):
+        # "peer/codex to claude": the sender's agent and the addressee, when present
+        sender = str(m.get("from", "?"))
+        if m.get("agent"):
+            sender += f"/{m['agent']}"
+        return f"from {sender}" + (f" to {m['to']}" if m.get("to") else "")
+
     lines = [
-        f"- [{m.get('type', 'message')}] from {m.get('from', '?')} at {m.get('at', '?')}: "
+        f"- [{m.get('type', 'message')}] {render_route(m)} at {m.get('at', '?')}: "
         f"{render_body(m)}"
         for m in messages
     ]

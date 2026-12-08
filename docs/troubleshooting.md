@@ -43,6 +43,16 @@
   `ln -s /path/to/clone ~/telex`. Check with
   `echo '{}' | python3 ~/telex/bin/telex_hook.py` after sending yourself a
   message.
+- **A message shows in `telex recv --all` but not to an agent**: it is
+  addressed (`to`) to a different agent, or the agent's reader has already shown
+  it. A reader started with `--as NAME` sees only mail for `NAME` or for nobody
+  and keeps its own cursor; the unnamed `recv` shows everything under another
+  cursor. Check the `to` field in `telex recv --all --json`.
+- **A reply to the peer's message appeared in your own inbox**: you added
+  `--local` to a reply to a message from the peer. `--local` is for a message
+  from this machine only, which the agent tells apart by `from` equalling this
+  machine's configured name; if both machines have the same name, give them
+  different ones with `telex init --name`.
 - **Works from your terminal, but the peer gets `remote command not found`**:
   ssh runs a non-interactive shell, which does not read `~/.bashrc` or
   `~/.zshrc`. See the note under Install in [Setup](setup.md).

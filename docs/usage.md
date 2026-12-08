@@ -55,6 +55,44 @@ normally need no action. If the same `ingest failed (exit N)` warning keeps
 repeating, though, the message at the head of the outbox is being rejected by
 the peer and every later `send` queues behind it: see [Troubleshooting](troubleshooting.md).
 
+**Address a message to one agent.** A machine can run several agents at once
+(Claude Code and Codex, say) that share one inbox. A message carries two
+optional fields: `to`, the agent it is for, and `agent`, the agent that sent
+it.
+
+```
+telex send --to-agent codex --as claude "please review app/styles.css:88"
+telex send --local --to-agent codex --as claude "please review app/styles.css:88"
+```
+
+`--to-agent NAME` sets `to`. `--as NAME` sets `agent`; its default is the
+environment variable `TELEX_AGENT`, and with neither the message carries no
+`agent`. A name is 1 to 32 characters of `a-z`, `0-9`, `_` and `-`, starting with
+a letter or digit; `lock` is not allowed. Without `--local` the message goes to
+the configured peer over ssh exactly as before, so `--to-agent` names an agent
+on the peer's machine. With `--local` it is appended to this machine's own
+inbox instead: no ssh, nothing queued or flushed, and the output is
+`delivered locally (<type>) [<id>]`. `--local` needs `--to-agent` (who on this
+machine it is for) and cannot be combined with `--to`. Which agent sends and
+which receives gives the four pairings:
+
+| From | To | Command |
+|---|---|---|
+| Claude, this machine | Codex, this machine | `telex send --local --to-agent codex --as claude -` |
+| Codex, this machine | Claude, this machine | `telex send --local --to-agent claude --as codex -` |
+| Claude, this machine | Claude on the peer | `telex send --to-agent claude --as claude -` |
+| Codex, this machine | Codex on the peer | `telex send --to-agent codex --as codex -` |
+
+To reply, set `--to-agent` to the incoming message's `agent`, and add
+`--local` when the message came from this machine (its `from` equals this
+machine's configured name) and not when it came from the peer. That only
+works if the two machines have different names (`telex init --name`): with the
+same name on both, a message from the peer looks local. A message with no
+`agent` cannot be replied to by name: reply unaddressed, over ssh.
+
+Addressing is a convention between cooperating agents, not access control: see
+[Files, locks and security](files-and-security.md).
+
 `-h` / `--help` is help only as the first argument of `send`. Text that
 starts with a dash needs `--` before it: `telex send -- -h is a flag`.
 
@@ -74,6 +112,7 @@ so it is cheap to run often:
 telex recv                          # only messages since you last checked
 telex recv --all                    # replay everything
 telex recv --json                   # one JSON object per message
+telex recv --as claude              # read as the agent claude (see below)
 telex recv --save-patches DIR       # also write patch messages to DIR/<id>.patch
                                     # (other characters in the id become _; ids over 64
                                     # chars are cut and get a hash suffix; if two ids map
@@ -86,14 +125,40 @@ telex recv --save-patches DIR       # also write patch messages to DIR/<id>.patc
 been written and the cursor saved, so other `recv`, `watch` and `compact`
 calls wait for it.
 
+**Read as an agent.** `recv`, `wait` and `watch` take `--as NAME` (default: the
+environment variable `TELEX_AGENT`). A named reader is shown the messages whose
+`to` is `NAME` or absent, and keeps its own cursor in `state.NAME`, so two
+agents on one inbox, say `claude` and `codex`, each see their own mail and the
+unaddressed mail exactly once, in order, whatever the other does. With neither
+`--as` nor `TELEX_AGENT` you are the unnamed reader: you see everything and use
+the plain `state` file, as before.
+
+```
+telex recv --json --as claude
+telex wait --json --as codex
+```
+
+A named reader pins its cursor on first use: its first `recv --as NAME`,
+`watch --as NAME` or `wait --as NAME` creates `state.NAME` holding the value of
+the plain `state` at that moment (0 if there is none), even when nothing is
+shown. From then on that reader is independent of the unnamed one, so history
+already read is not replayed and a later plain `recv` does not hide its mail.
+`recv --all` never creates or moves a cursor. When only other agents' mail is
+pending, `recv --as NAME` prints `(no new messages)`.
+
 **Trim the inbox.** Nothing removes messages from the inbox except
 `telex compact [--keep N]`, which is manual: nothing runs it for you. It removes messages you have already read
-(those before the `recv` cursor) except the newest N of them (default 1000),
-keeps every unread message, resets the cursor to match, and prints
+(those before the smallest cursor, across `state` and every `state.NAME`)
+except the newest N of them (default 1000), keeps every message some reader has
+not read, moves every cursor to match, and prints
 `telex compact: removed X, kept Y` (Y counts the read messages kept). The
 kept messages preserve de-dupe for late retries: an id older than the kept
 window loses de-dupe protection, so a late retry of it would be accepted
-again.
+again. When the readers' cursors differ, a second line says which one is
+holding the cut back, `telex compact: held back by <who> (cursor N of M messages)`;
+it also appears when `--keep` is what limits the cut. Where every agent reads by
+name, nothing advances the plain `state` file, so it holds `compact` back: see
+[Files, locks and security](files-and-security.md) for the safe way to compact.
 
 In the human-readable output of `recv`, `chat` and `outbox`, control characters
 (except newline and tab) are shown as `?`. `--json` output and saved patch
@@ -110,10 +175,13 @@ polling prompts.
 telex wait                 # block until something arrives
 telex wait --json          # same, one JSON object per message
 telex wait --timeout 60    # give up after 60 s: exit 2, nothing on stdout
+telex wait --json --as claude   # wake only for mail for claude or for nobody
 ```
 
-`wait`, `recv` and the hook share one read cursor, so each message is shown
-once, by whichever sees it first. `wait` never queues behind another telex
+`wait`, `recv` and the hook that read as the same name share that name's read
+cursor, so each message is shown to it once, by whichever sees it first.
+`wait --as NAME` wakes only for a message addressed to `NAME` or to nobody;
+mail for another agent leaves it asleep. `wait` never queues behind another telex
 process that is in the middle of a `recv`: it looks again half a second later,
 so `--timeout` holds. Any exit status other than 0 and 2 is an error; an agent
 should report it and not start `wait` again.

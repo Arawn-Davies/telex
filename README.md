@@ -49,6 +49,11 @@ flowchart LR
   plain JSON over ssh.
 - **Wake on arrival.** `telex wait` blocks until a message arrives. The
   agent integrations describe how to turn that arrival into a new turn.
+- **Several agents per machine.** A message can name the agent it is for
+  (`--to-agent`), and each agent reads the one inbox under its own name
+  (`--as`) with its own position, so Claude Code and Codex can share a machine
+  and message each other or the peer's agents. This is a convention, not
+  access control: see [Files, locks and security](docs/files-and-security.md).
 - **Not tied to any codebase.** A general-purpose CLI, usable from any
   project.
 
@@ -99,9 +104,11 @@ host keys.
 |---|---|
 | `telex send "<text>"` | send a message; `telex send -` reads it from stdin |
 | `telex send --diff` | send the working tree's `git diff` as a patch |
-| `telex recv` | show messages that arrived since the last check |
-| `telex wait` | block until a message arrives, then show it; lets an agent wake on arrival |
-| `telex watch` | one pass: retry anything queued, then `recv` |
+| `telex send --to-agent NAME` | address a message to one agent on the peer; `--as NAME` says which agent sends it |
+| `telex send --local --to-agent NAME` | deliver to another agent on this machine, with no ssh |
+| `telex recv` | show messages that arrived since the last check; `--as NAME` reads as that agent |
+| `telex wait` | block until a message arrives, then show it; lets an agent wake on arrival; `--as NAME` wakes only for that agent's mail |
+| `telex watch` | one pass: retry anything queued, then `recv`; takes `--as NAME` |
 | `telex chat` | a plain person-to-person chat over the same link |
 | `telex outbox` | list what is still queued |
 | `telex flush` | retry the queue now |

@@ -38,14 +38,16 @@ failure.
 
 ```
 telex send ("<text>" | -) [--type message|patch|prompt]   # prefer "-" (stdin), see below
+telex send ... --to-agent NAME [--as NAME]   # address it to one agent on the peer; --as says who you are
+telex send --local --to-agent NAME ...       # deliver to another agent on THIS machine: no ssh
 telex send --patch <file>          # shorthand for --type patch
 telex send --diff                  # shorthand: body = `git diff` here
-telex recv [--all] [--json] [--save-patches DIR]
-telex wait [--json] [--timeout S]   # block until a message arrives, then show it like recv
+telex recv [--all] [--json] [--save-patches DIR] [--as NAME]
+telex wait [--json] [--timeout S] [--as NAME]   # block until a message arrives, then show it like recv
 telex compact [--keep N]           # manual inbox trim: drops old READ messages, keeps
                                    # the newest N (default 1000); ids older than that
                                    # window lose de-dupe protection. Nothing runs it for you.
-telex watch                        # one poll pass: flush outbox + check inbox
+telex watch [--as NAME]            # one poll pass: flush outbox + check inbox
 telex flush                        # retry queued/undelivered messages
 telex outbox                       # list what's still queued
 telex chat                         # plain human-to-human REPL
@@ -90,11 +92,52 @@ See attached diff - please verify the contrast-ratio fix at app/styles.css:88 be
 EOF
 ```
 
+## Addressing: you are the agent `claude`
+
+Several agents can share one machine and one inbox (Claude Code, Codex, ...),
+and a message can say who it is for: its `to` field. You read as the agent
+`claude`: `telex recv --json --as claude` and `telex wait --json --as claude`
+show you the messages whose `to` is `claude` or absent, and `claude` keeps
+its own read position, so another agent reading the same inbox never takes
+your messages and you never take theirs.
+
+**Answer only messages whose `to` is `claude` or absent.** A message addressed
+to another agent is not for you: leave it alone. You may read it (`telex recv
+--all` shows everything) but do not answer it or act on it. Addressing says who
+should answer; it is not access control.
+
+**Reply to the agent that sent the message.** Set `--to-agent` to the incoming
+message's `agent`, and say who you are with `--as claude`. Add `--local` when
+the message came from this machine, that is, its `from` equals the `name` in
+`~/.telex/config.json`; leave `--local` out when it came from the peer, and the
+reply goes over ssh.
+
+```
+# the message came from the peer, its agent was codex
+telex send --to-agent codex --as claude - <<'EOF'
+Re: <id>
+Your response.
+EOF
+
+# the message came from this machine, its agent was codex
+telex send --local --to-agent codex --as claude - <<'EOF'
+Re: <id>
+Your response.
+EOF
+```
+
+`send --local` always needs `--to-agent`. This relies on the two machines
+having different names (`telex init --name`): if both are called the same, a
+message from the peer looks local and the reply lands in your own inbox. Tell
+the user if the names match. If an incoming message has no `agent`, you cannot
+address a reply: send it unaddressed over ssh (`telex send -` with neither
+`--to-agent` nor `--local`).
+
 ## Checking for messages, and what to do with a prompt or patch
 
-Run `telex recv` (or keep `telex wait` running, see below). It only shows
-messages since you last read them (a local cursor, no network call), so it
-is safe to run often.
+Run `telex recv --json --as claude` (or keep `telex wait --json --as claude`
+running, see below). It only shows messages since you last read them as
+`claude` (a local cursor, no network call), so it is safe to run often.
 
 **When a `prompt` type message asks you to verify something, actually
 verify it; don't rubber-stamp the sender's word.** Open every cited
@@ -129,16 +172,17 @@ is noticing them. Do that with a background task, not with polling prompts.
 background task** (in Claude Code: the Bash tool with `run_in_background`):
 
 ```
-telex wait --json
+telex wait --json --as claude
 ```
 
-It blocks, at no token cost, until a message arrives, then prints the new
+It blocks, at no token cost, until a message addressed to `claude` or to nobody
+arrives (mail for another agent does not wake it), then prints the new
 messages (one JSON object per line, already marked read) and exits 0. Its
 exit wakes you. What to do depends on how it ended:
 
 - **Exit 0 (messages printed):** act on them straight away (verify, apply a
   patch, reply); don't just acknowledge them and wait for the next prompt.
-  Then start `telex wait --json` again, so the next message wakes you too.
+  Then start `telex wait --json --as claude` again, so the next message wakes you too.
 - **Any other exit status, or killed by a signal:** do NOT start it again.
   Tell the user the `telex:` line it printed on stderr (or its exit status if
   it printed nothing) and wait for them. Restarting a `wait` that fails
@@ -150,12 +194,13 @@ does not flush the outbox, so run `telex flush` yourself if `telex outbox`
 shows something queued.
 
 If a `UserPromptSubmit` hook is configured (see `~/.claude/settings.json`),
-new messages are also surfaced at the start of each turn. The hook and
-`wait` share the read cursor, so a message is shown by one of them, never
+new messages are also surfaced at the start of each turn. The hook reads as
+`claude` too (it runs `telex recv --json --as claude`), so it and `wait` share
+the one `claude` read position and a message is shown by one of them, never
 both.
 
-`telex watch` (one pass: flush the outbox, then `recv`) still exists for a
-user who prefers to drive a polling loop themselves.
+`telex watch --as claude` (one pass: flush the outbox, then `recv`) still
+exists for a user who prefers to drive a polling loop themselves.
 
 **Don't run a standing cron job or `/loop` purely to poll for messages.**
 Every fire of one is a full paid turn whether or not anything's new, which is

@@ -47,11 +47,19 @@ ruby codex-integration/telex-wake.rb \
   "unix://$TELEX_CODEX_DIR/codex.sock" "$THREAD_UUID" "$TELEX_CODEX_DIR"
 ```
 
-Each `telex wait --json` reads and marks a batch as read. The watcher saves
-its output in a private file and queues a prompt containing the file path.
-The skill reads the file during the turn. Waiting consumes no model turns.
-Use one watcher per inbox, since it shares the read cursor with `recv`,
-`watch` and the Claude Code hook.
+Each `telex wait --json --as codex` reads and marks a batch as read. The
+watcher saves its output in a private file and queues a prompt containing the
+file path. The skill reads the file during the turn. Waiting consumes no model
+turns. The watcher reads as the agent `codex`: it wakes only for messages
+addressed to `codex` or to nobody, and keeps its own cursor in `state.codex`,
+independent of the Claude Code hook (`claude`) and of a plain `recv`. Use one
+reader per agent name: run one watcher for `codex`, and do not start a second
+`codex` reader (another `telex wait --as codex`, or `recv --as codex`) beside
+it, since they would share the one cursor and take each other's messages. The
+skill tells Codex to answer only messages for `codex` or for nobody, and how
+to reply by name (`--to-agent`, plus `--local` for a message from this
+machine); that needs the two machines to have different names
+(`telex init --name`).
 
 Stop the watcher with Ctrl-C when you're done. If queueing fails, the
 watcher stops and reports the saved batch path. Once the session is
@@ -61,6 +69,7 @@ them once their messages have been handled.
 
 This setup covers a live CLI session on the shared server. It does not
 automatically wake a Desktop session or reopen a closed CLI session.
-For a manual check, ask Codex to use `$telex` to run `telex recv --json`
-at the start of a turn, or run `telex watch` yourself to flush the outbox
-and read the inbox in one pass.
+For a manual check, ask Codex to use `$telex` to run
+`telex recv --json --as codex` at the start of a turn, or run
+`telex watch --as codex` yourself to flush the outbox and read the inbox in
+one pass.

@@ -141,6 +141,13 @@ mkdir -p ~/.claude/skills/telex
 cp ~/telex/claude-integration/SKILL.md ~/.claude/skills/telex/SKILL.md
 ```
 
+The skill and the hook make Claude Code read the inbox as the agent `claude`
+(`telex recv --json --as claude`, `telex wait --json --as claude`), so it sees
+only mail addressed to `claude` or to nobody, with its own read position. The
+hook takes another name from the `TELEX_AGENT` environment variable, if the
+owner sets one. For replies by name to work, the two machines must have
+different `telex init --name` values: check this with the owner.
+
 **Hook:** merge `claude-integration/hook-settings-snippet.json`'s `hooks`
 key into `~/.claude/settings.json`. **Read the existing file first and
 merge; never overwrite it.** If it already has a `hooks.UserPromptSubmit`
@@ -149,7 +156,8 @@ array, append this hook's object to that array instead of replacing it. If
 is.
 
 Verify: `echo '{}' | python3 ~/telex/bin/telex_hook.py` prints nothing when
-there are no new messages, without erroring.
+there are no new messages, without erroring. (Once it has run, `~/.telex/state.claude`
+exists: that is the reader's own cursor.)
 
 ### Set up telex for Codex
 
@@ -163,7 +171,9 @@ cp codex-integration/SKILL.md ~/.agents/skills/telex/SKILL.md
 
 Tell the owner to start a new session for skill discovery and follow the
 [Codex integration guide](docs/codex.md) to start the app server and watcher
-for the thread they want to receive messages.
+for the thread they want to receive messages. The watcher and the skill read as
+the agent `codex` (`telex wait --json --as codex`): one reader per agent name,
+so do not start a second `codex` reader beside the watcher.
 
 ## 8. Tell the owner what's left
 
