@@ -980,7 +980,7 @@ end
 # Only a regular file is ever opened (a FIFO would block the read for ever while
 # state.lock is held): lstat first, then NONBLOCK|NOFOLLOW in case the entry is
 # swapped in between, and the opened handle is checked again.
-def cursor_read(reader = nil)
+def cursor_read(reader = nil, seed = nil)
   path = state_file(reader)
   not_regular_state! unless File.lstat(path).file?
 
@@ -991,7 +991,7 @@ def cursor_read(reader = nil)
 rescue Errno::ENOENT
   # A named reader that has not read yet starts where the legacy cursor is.
   # Nothing is written here: state.NAME is created by the reader's first save.
-  reader ? cursor_read : 0
+  reader ? (seed || cursor_read) : 0
 end
 
 # The cursor file of a reader: `state` for the legacy reader (nil), `state.NAME`
@@ -1013,8 +1013,8 @@ def effective_cursor(cursor, count)
   cursor.between?(0, count) ? cursor : 0
 end
 
-def cursor_get(reader = nil)
-  cursor_read(reader)
+def cursor_get(reader = nil, seed = nil)
+  cursor_read(reader, seed)
 rescue SystemCallError => e
   # a reader without a file of its own yet fell back to the legacy cursor
   path = state_file(reader)
@@ -1039,12 +1039,13 @@ end
 
 # First use of a named reader: its cursor is a snapshot of the legacy cursor
 # taken once, not a pointer that goes on following it, so it is written now
-# even when nothing is shown. The caller holds state.lock.
-def pin_cursor(reader)
+# even when nothing is shown. The caller holds state.lock. SEED, if given, is the
+# snapshot a waiting reader took at start-up and is pinned instead of the live value.
+def pin_cursor(reader, seed = nil)
   return if cursor_file?(reader)
 
   count = read_inbox_lines_or_die.length
-  cursor_set(effective_cursor(cursor_get, count), reader)
+  cursor_set(effective_cursor(cursor_get(reader, seed), count), reader)
 end
 
 # Whether READER is meant to see ENVELOPE: the legacy reader (nil) sees all;
@@ -1186,12 +1187,12 @@ def cmd_recv(args)
   end
 end
 
-def recv_print(show_all, as_json, save_dir, reader: nil, announce_empty: true)
+def recv_print(show_all, as_json, save_dir, reader: nil, seed: nil, announce_empty: true)
   lines = read_inbox_lines_or_die
   start = 0
   unless show_all
     pinning = reader && !cursor_file?(reader)
-    cursor = cursor_get(reader)
+    cursor = cursor_get(reader, seed)
     # A cursor beyond the complete lines is not trusted (see effective_cursor):
     # recv starts from 0, and the cursor is written after what it shows.
     start = effective_cursor(cursor, lines.length)
@@ -1255,9 +1256,9 @@ WAIT_TIMED_OUT = 2  # exit status when --timeout passes with nothing new
 # Whether anything past READER's cursor would be shown: for a named reader an
 # unreadable line counts (recv warns about it, as it does for the legacy
 # reader), a line addressed to another agent does not. Takes no lock.
-def unread_in_inbox?(reader = nil)
+def unread_in_inbox?(reader = nil, seed = nil)
   lines = read_inbox_lines_or_die
-  cursor = effective_cursor(cursor_get(reader), lines.length)
+  cursor = effective_cursor(cursor_get(reader, seed), lines.length)
   return lines.length > cursor if reader.nil?
 
   (lines[cursor..] || []).any? do |line|
@@ -1297,15 +1298,27 @@ def cmd_wait(args)
   deadline = timeout && clock.call + timeout
   seen = :unchecked
   pinned = reader.nil?
+  # Until its own cursor file exists a named reader works from the legacy cursor
+  # as it was at start-up, never the live one: a legacy recv that runs meanwhile
+  # must not move it past mail addressed to this reader. At worst a message is
+  # shown twice, never lost.
+  seed = nil
+  if reader && !cursor_file?(reader)
+    count = read_inbox_lines_or_die.length
+    seed = effective_cursor(cursor_get, count)
+  end
   loop do
     # A named reader's first cursor write, taken without queueing for state.lock
-    # like the rest of wait; until it succeeds the fallback read is used.
+    # like the rest of wait; until it succeeds the start-up snapshot is its position.
+    seed = nil if seed && cursor_file?(reader)
+    pinned = true if seed.nil?
     unless pinned
       lock, got = open_lock(STATE_LOCK, File::LOCK_EX | File::LOCK_NB)
       begin
         if got
-          pin_cursor(reader)
+          pin_cursor(reader, seed)
           pinned = true
+          seed = nil
           seen = :unchecked
         end
       ensure
@@ -1314,14 +1327,14 @@ def cmd_wait(args)
     end
     signature = inbox_signature
     # The inbox is read (and state.lock taken) only when the file changed.
-    if signature != seen && unread_in_inbox?(reader)
+    if signature != seen && unread_in_inbox?(reader, seed)
       # Never queue for state.lock: a `recv` paused in a pager may hold it for
       # as long as it likes, and --timeout has to hold. A busy lock leaves the
       # change unrecorded, so the next round tries again.
       lock, got = open_lock(STATE_LOCK, File::LOCK_EX | File::LOCK_NB)
       begin
         if got
-          return if recv_print(false, as_json, nil, reader: reader, announce_empty: false)
+          return if recv_print(false, as_json, nil, reader: reader, seed: seed, announce_empty: false)
 
           seen = signature
         end

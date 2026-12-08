@@ -3270,7 +3270,7 @@ ok "[reader] pin: wait --as codex creates state.codex at start-up" test "$(cat "
 rd_in rdS x1 codex
 tx rdS recv >/dev/null 2>&1
 wait "$rd_pid"; rd_rc=$?
-ok "[reader] pin: wait returns 0 although a legacy recv read the message" test "$rd_rc" = "0"
+ok "[reader] pin: wait returns 0 with a legacy recv running at about the same time" test "$rd_rc" = "0"
 ok "[reader] pin: and shows codex's message" test "$(rd_ids "$T/rd.s.out")" = "x1"
 fresh_machine rdT >/dev/null
 tx rdT init --peer user@host --name rdt >/dev/null 2>&1
@@ -3294,6 +3294,33 @@ tx rdU wait --as codex --timeout 1 >/dev/null 2>&1
 ok "[reader] pin: a later wait pins" test -e "$T/rdU/state.codex"
 rd_in rdU u1 codex
 ok "[reader] pin: and works" test "$(rd_ids <(tx rdU wait --json --as codex --timeout 5 2>/dev/null))" = "u1"
+
+# wait --as started while state.lock is busy keeps the position it started from: a
+# legacy recv queued on the lock reads codex's message first and must not hide it
+fresh_machine rdV >/dev/null
+tx rdV init --peer user@host --name rdv >/dev/null 2>&1
+rd_in rdV m1
+tx rdV recv >/dev/null 2>&1
+ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 0.05 until File.exist?(ARGV[2]); sleep 0.3' "$T/rdV/state.lock" "$T/rd.v.held" "$T/rd.v.gate" &
+rd_holder=$!
+wait_for "$T/rd.v.held" held
+tx rdV wait --json --as codex --timeout 20 >"$T/rd.v.out" 2>/dev/null &
+rd_pid=$!
+# wait's start-up (its snapshot) has no visible event: a generous pause, which
+# can only make this test fail, never pass wrongly, if the machine is slower still
+sleep 2
+rd_in rdV x1 codex
+tx rdV recv >"$T/rd.v.legacy" 2>&1 &
+rd_lpid=$!
+ok "[reader] race: the legacy recv is queued on the busy lock" kill -0 "$rd_lpid"
+ok "[reader] race: the legacy cursor has not moved" test "$(cat "$T/rdV/state")" = "1"
+ok "[reader] race: wait has not pinned past anything" test ! -e "$T/rdV/state.codex"
+: >"$T/rd.v.gate"
+wait "$rd_holder" 2>/dev/null; wait "$rd_lpid" 2>/dev/null; wait "$rd_pid"; rd_rc=$?
+ok "[reader] race: the legacy recv showed x1" grep -q 'body x1' "$T/rd.v.legacy"
+ok "[reader] race: wait exits 0" test "$rd_rc" = "0"
+rd_all="$(cat "$T/rd.v.out"; tx rdV recv --json --as codex 2>/dev/null)"
+ok "[reader] race: codex gets x1 exactly once, from wait or the next recv" test "$(grep -c '"id":"x1"' <<<"$rd_all")" = "1"
 
 # only mail for another agent: recv says so, wait does not wake
 fresh_machine rdB >/dev/null
