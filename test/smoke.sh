@@ -3646,12 +3646,108 @@ cm_help="$(tx cmA help 2>&1 | sed -n '/^  telex compact/,/^  telex watch/p')"
 ok "[compact] usage says the smallest cursor decides" grep -qi 'smallest' <<<"$cm_help"
 }
 
+part_p35() {
+# ---- send --local: deliver to this machine's own inbox, no ssh, no outbox
+fresh_machine lcA >/dev/null
+tx lcA init --peer user@host --name lca >/dev/null 2>&1
+lc_send() { FAKE_SSH_MODE=missing FAKE_SSH_LOG="$T/lc.log" tx lcA send "$@"; }
+: >"$T/lc.log"; rm -f "$T/lc.log"
+lc_out="$(printf 'hello codex' | lc_send --local --to-agent codex --as claude - 2>"$T/lc.err")"; lc_rc=$?
+lc_id="$(sed -n 's/^delivered locally (message) \[\(.*\)\]$/\1/p' <<<"$lc_out")"
+ok "[local] send --local exits 0" test "$lc_rc" = "0"
+ok "[local] prints exactly delivered locally (message) [id]" test -n "$lc_id" -a "$(grep -c '' <<<"$lc_out")" = "1"
+ok "[local] nothing on stderr" test ! -s "$T/lc.err"
+ok "[local] the inbox gained exactly one line" test "$(inbox_lines lcA)" = "1"
+lc_line="$(ruby -Eutf-8 -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); puts [h["id"], h["to"], h["agent"], h["from"], h["type"], h["body"], h["received_at"].to_s.empty? ? "norecv" : "recv"].join("|")' "$T/lcA/inbox.jsonl")"
+ok "[local] envelope: id, to codex, agent claude, from lca, type, body, received_at" test "$lc_line" = "$lc_id|codex|claude|lca|message|hello codex|recv"
+ok "[local] the fake ssh was never run" test ! -s "$T/lc.log"
+ok "[local] no outbox was written" test "$(outbox_lines lcA)" = "0"
+ok "[local] no flush or outbox lock file was created" test ! -e "$T/lcA/flush.lock" -a ! -e "$T/lcA/outbox.lock"
+ok "[local] recv --as codex shows it" test "$(tx lcA recv --json --as codex 2>/dev/null | ruby -Eutf-8 -rjson -e 'puts $stdin.each_line.map { |l| JSON.parse(l)["id"] }.join(",")')" = "$lc_id"
+ok "[local] recv --as claude does not" test -z "$(tx lcA recv --json --as claude 2>/dev/null)"
+
+# argument text and the other body sources
+lc_out="$(lc_send --local --to-agent codex "arg text" 2>&1)"
+ok "[local] argument text works" test "${lc_out#delivered locally (message) [}" != "$lc_out" -a "$(inbox_lines lcA)" = "2"
+lc_send --local --type prompt --to-agent codex "a prompt" >"$T/lc.o" 2>&1
+ok "[local] --type prompt prints and stores type prompt" grep -q '^delivered locally (prompt) \[' "$T/lc.o"
+ok "[local] stored type is prompt" test "$(ruby -Eutf-8 -rjson -e 'puts JSON.parse(File.readlines(ARGV[0]).last)["type"]' "$T/lcA/inbox.jsonl")" = "prompt"
+printf -- '--- a\n+++ b\n' >"$T/lc.patch"
+lc_send --local --patch "$T/lc.patch" --to-agent codex >"$T/lc.o" 2>&1
+ok "[local] --patch prints and stores type patch" grep -q '^delivered locally (patch) \[' "$T/lc.o"
+ok "[local] stored patch type and body" test "$(ruby -Eutf-8 -rjson -e 'h = JSON.parse(File.readlines(ARGV[0]).last); puts [h["type"], h["body"]].join("|")' "$T/lcA/inbox.jsonl")" = "patch|$(cat "$T/lc.patch")"
+lc_repo="$T/lcrepo"; mkdir -p "$lc_repo"
+( cd "$lc_repo" && git init -q . && printf 'one\n' >f && git add f && git -c user.name=t -c user.email=t@t commit -qm i && printf 'two\n' >f \
+  && FAKE_SSH_MODE=missing FAKE_SSH_LOG="$T/lc.log" TELEX_HOME="$T/lcA" TELEX_SSH="$ROOT/test/fake_ssh" "$ROOT/bin/telex" send --local --diff --to-agent codex >"$T/lc.o" 2>&1 )
+ok "[local] --diff prints delivered locally (patch)" grep -q '^delivered locally (patch) \[' "$T/lc.o"
+ok "[local] five inbox lines now" test "$(inbox_lines lcA)" = "5"
+ok "[local] ssh still never ran" test ! -s "$T/lc.log"
+
+# argument errors write nothing
+lc_before="$(inbox_lines lcA)"
+lc_err="$(lc_send --local "no agent" 2>&1 >/dev/null)"; lc_rc=$?
+ok "[local] without --to-agent exits 1 with the message" test "$lc_rc" = "1" -a "$lc_err" = "telex: --local needs --to-agent NAME"
+lc_err="$(lc_send --local --to user@host --to-agent codex "x" 2>&1 >/dev/null)"; lc_rc=$?
+ok "[local] with --to exits 1 with the message" test "$lc_rc" = "1" -a "$lc_err" = "telex: --local cannot be combined with --to"
+lc_err="$(lc_send --local --to user@host "x" 2>&1 >/dev/null)"
+ok "[local] --local --to without --to-agent reports --to first" test "$lc_err" = "telex: --local cannot be combined with --to"
+lc_err="$(lc_send --local --to-agent codex 2>&1 </dev/null >/dev/null)"
+ok "[local] an empty body is refused" test -n "$lc_err"
+ok "[local] argument errors wrote nothing" test "$(inbox_lines lcA)" = "$lc_before" -a ! -s "$T/lc.log"
+fresh_machine lcN >/dev/null
+lc_err="$(FAKE_SSH_LOG="$T/lc.log" tx lcN send --local --to-agent codex hi 2>&1 >/dev/null)"; lc_rc=$?
+ok "[local] an uninitialised home gives the usual error and writes nothing" test "$lc_rc" = "1" -a -n "$lc_err" -a ! -e "$T/lcN/inbox.jsonl"
+
+# size and encoding limits
+ruby -e 'print "x" * 8_400_000' >"$T/lc.big"
+lc_err="$(lc_send --local --to-agent codex - <"$T/lc.big" 2>&1 >/dev/null)"; lc_rc=$?
+ok "[local] an over-limit body is refused, naming the limit" test "$lc_rc" = "1" -a -n "$(grep '8388608' <<<"$lc_err")"
+printf '\377\376 bad\n' >"$T/lc.bad"
+lc_err="$(lc_send --local --to-agent codex - <"$T/lc.bad" 2>&1 >/dev/null)"; lc_rc=$?
+ok "[local] invalid UTF-8 is refused as for a normal send" test "$lc_rc" = "1" -a "$lc_err" = "telex: message is not valid UTF-8 — telex carries text only"
+ok "[local] refused bodies wrote nothing" test "$(inbox_lines lcA)" = "$lc_before"
+
+# a queued outbox is neither flushed nor extended
+fresh_machine lcQ >/dev/null
+tx lcQ init --peer user@host --name lcq >/dev/null 2>&1
+FAKE_SSH_MODE=down tx lcQ send "queued-first" >/dev/null 2>&1
+lc_ob="$(cat "$T/lcQ/outbox.jsonl")"
+rm -f "$T/lcq.log"
+lc_err="$(FAKE_SSH_MODE=deliver FAKE_PEER_HOME="$T/lcA" FAKE_SSH_LOG="$T/lcq.log" tx lcQ send --local --to-agent codex "local-one" 2>&1 >"$T/lcq.o")"
+ok "[local] with a queued message: no warning on stderr" test -z "$lc_err"
+ok "[local] with a queued message: delivered locally" grep -q '^delivered locally (message) \[' "$T/lcq.o"
+ok "[local] outbox is byte-identical" test "$(cat "$T/lcQ/outbox.jsonl")" = "$lc_ob"
+ok "[local] ssh never ran with a queued outbox" test ! -s "$T/lcq.log"
+ok "[local] the local message is in this inbox, the queued one is not" test "$(inbox_lines lcQ)" = "1" -a "$(body_count lcQ inbox local-one)" = "1"
+
+# concurrency: twenty local sends racing ingests
+fresh_machine lcR >/dev/null
+tx lcR init --peer user@host --name lcr >/dev/null 2>&1
+lc_pids=()
+for i in $(seq 1 20); do
+  ( tx lcR send --local --to-agent codex "local-$i" >/dev/null 2>&1 ) &
+  lc_pids+=($!)
+  ( printf '{"id":"ing-%s","body":"ingest-%s"}' "$i" "$i" | tx lcR ingest >/dev/null 2>&1 ) &
+  lc_pids+=($!)
+done
+wait
+lc_chk="$(ruby -Eutf-8 -rjson -e 'ids = []; bad = 0
+  File.readlines(ARGV[0]).each { |l| begin; ids << JSON.parse(l)["id"]; rescue; bad += 1; end }
+  locals = File.readlines(ARGV[0]).count { |l| (JSON.parse(l)["body"] =~ /\Alocal-/ rescue nil) }
+  puts [ids.size, ids.uniq.size, bad, locals, ids.count { |i| i.start_with?("ing-") }].join(",")' "$T/lcR/inbox.jsonl")"
+ok "[local] 40 whole lines, every id once, 20 local, 20 ingested" test "$lc_chk" = "40,40,0,20,20"
+
+# help
+lc_help="$(tx lcA help 2>&1)"
+ok "[local] help lists --local" grep -q -- '--local' <<<"$lc_help"
+}
+
 # ---- runner ----------------------------------------------------------------
 # Each part runs in its own process with its own scratch directory, several at
 # a time, and the parent prints their output in the order of PARTS, so the
 # output is the same on every run. TELEX_SMOKE_JOBS=1 runs them one by one.
 
-PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33 p34"
+PARTS="p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33 p34 p35"
 # parts that take longest start first
 SLOW_FIRST="p21 p02 p24 p17 p22 p15 p19 p28 p29 p30 p25 p26 p27 p13 p10"
 
