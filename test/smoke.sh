@@ -569,6 +569,22 @@ end
 puts bad.uniq
 ' "$(tx a help 2>&1)" "$DOCS_MD" "$ROOT/claude-integration/SKILL.md" 2>&1)"
 ok "every telex command named in README and SKILL.md exists in help" test -z "$docs_cmds"
+codex_docs_options="$(ruby -Eutf-8 -e '
+valid = ARGV.shift.scan(/--[a-z][a-z0-9-]*/).uniq
+ARGV.each do |file|
+  text = File.read(file)
+  fence = /^[ \t]*```[^\n]*\n(.*?)^[ \t]*```/m
+  examples = text.scan(fence).flatten
+  examples += text.gsub(fence, "").scan(/`([^`\n]+)`/).flatten
+  examples.each do |example|
+    example.scan(/\btelex[ \t]+[a-z][\w-]*([^\n;|&]*)/).flatten.each do |args|
+      (args.scan(/--[a-z][a-z0-9-]*/) - valid).each { |option| puts "#{file}: #{option}" }
+    end
+  end
+end
+' "$(tx a help)" "$ROOT/codex-integration/SKILL.md" "$ROOT/docs/codex.md" 2>&1)"
+ok "Codex integration docs only use telex options listed in help" test -z "$codex_docs_options"
+[ -n "$codex_docs_options" ] && printf '     unknown: %s\n' "$codex_docs_options"
 [ -n "$docs_cmds" ] && echo "$docs_cmds" | sed 's/^/     unknown: /'
 }
 

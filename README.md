@@ -47,9 +47,8 @@ flowchart LR
 - **Agent-agnostic.** Either end can be any agent that can run a shell
   command: Claude Code, Codex or another, in any pairing. The messages are
   plain JSON over ssh.
-- **Wakes the agent.** `telex wait` blocks until a message arrives, so an
-  agent running it in the background reacts without being prompted. Claude
-  Code also gets a ready-made skill and hook.
+- **Wake on arrival.** `telex wait` blocks until a message arrives. The
+  agent integrations describe how to turn that arrival into a new turn.
 - **Not tied to any codebase.** A general-purpose CLI, usable from any
   project.
 
@@ -117,8 +116,9 @@ host keys.
 - [Files, locks and security](docs/files-and-security.md)
 - [Claude Code integration](docs/claude-code.md): the skill and the hook for
   that agent
+- [Codex integration](docs/codex.md): the skill and local wake-up watcher
 - [Troubleshooting](docs/troubleshooting.md)
 - [Testing](docs/testing.md)
 
 An AI agent asked to install telex should follow [CLAUDE.md](CLAUDE.md): steps
-1 to 6 apply to any agent, and step 7 installs the Claude Code integration.
+1 to 6 apply to any agent. Step 7 covers the agent-specific setup.
