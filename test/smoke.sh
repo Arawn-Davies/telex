@@ -3304,11 +3304,25 @@ tx rdV recv >/dev/null 2>&1
 ruby -e 'f = File.open(ARGV[0], File::RDWR | File::CREAT); f.flock(File::LOCK_EX); File.write(ARGV[1], "held"); sleep 0.05 until File.exist?(ARGV[2]); sleep 0.3' "$T/rdV/state.lock" "$T/rd.v.held" "$T/rd.v.gate" &
 rd_holder=$!
 wait_for "$T/rd.v.held" held
-tx rdV wait --json --as codex --timeout 20 >"$T/rd.v.out" 2>/dev/null &
+# wait takes its start-up snapshot before its first sleep, and nothing on its path
+# sleeps earlier: a stand-in library marks that first sleep, which is the event
+# that the snapshot has been taken
+mkdir -p "$T/rdlib"
+cat >"$T/rdlib/rdsleep.rb" <<'RB'
+module RdFirstSleep
+  def sleep(*args)
+    unless $rd_slept
+      $rd_slept = true
+      File.write(ENV.fetch("RD_SLEEP_MARK"), "slept")
+    end
+    super
+  end
+end
+Object.prepend(RdFirstSleep)
+RB
+RD_SLEEP_MARK="$T/rd.v.slept" TELEX_HOME="$T/rdV" TELEX_SSH="$ROOT/test/fake_ssh" ruby -I "$T/rdlib" -rrdsleep "$ROOT/bin/telex" wait --json --as codex --timeout 20 >"$T/rd.v.out" 2>/dev/null &
 rd_pid=$!
-# wait's start-up (its snapshot) has no visible event: a generous pause, which
-# can only make this test fail, never pass wrongly, if the machine is slower still
-sleep 2
+ok "[reader] race: the stand-in was loaded and wait has taken its snapshot (first sleep)" wait_for "$T/rd.v.slept" slept 300
 rd_in rdV x1 codex
 tx rdV recv >"$T/rd.v.legacy" 2>&1 &
 rd_lpid=$!
