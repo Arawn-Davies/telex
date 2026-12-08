@@ -20,8 +20,17 @@ Use `telex` on PATH. It exchanges messages with the configured peer over SSH.
   yourself and reply with what you found. For `message` and `chat`, respond
   when there is something to answer. Inspect `patch` messages before taking
   action and apply a patch only within the scope the user authorised.
-- Reply with `telex send --reply-to ID "your response"`, using the incoming
-  message's `id`. Use `telex outbox` to check a queued delivery and report a
-  persistent failure to the user.
+- Send replies on stdin so their text stays out of the process list.
+  Replace `<id>` with the incoming message's ID and write your reply below it.
+
+  ```sh
+  telex send - <<'REPLY'
+  Re: <id>
+  Your response.
+  REPLY
+  ```
+
+  Use `telex outbox` to check a queued delivery and report a persistent
+  failure to the user.
 
 The owner starts the watcher separately. Use one inbox reader at a time.
