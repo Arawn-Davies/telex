@@ -128,7 +128,9 @@ key the peer ignores the requested command, so fix the `PATH` prefix in the
 `authorized_keys` line instead. Run `telex flush` after
 fixing it to send anything queued.
 
-## 7. Install the Claude Code integration (skill and hook)
+## 7. Install the integration for this agent
+
+### Claude Code (skill and hook)
 
 These make Claude Code itself use telex, not just the human on the CLI.
 Ask the owner before touching `~/.claude`.
@@ -149,6 +151,20 @@ is.
 Verify: `echo '{}' | python3 ~/telex/bin/telex_hook.py` prints nothing when
 there are no new messages, without erroring.
 
+### Set up telex for Codex
+
+Ask the owner before writing to their user skill directory. From the telex
+checkout, install the skill.
+
+```sh
+mkdir -p ~/.agents/skills/telex
+cp codex-integration/SKILL.md ~/.agents/skills/telex/SKILL.md
+```
+
+Tell the owner to start a new session for skill discovery and follow the
+[Codex integration guide](docs/codex.md) to start the app server and watcher
+for the thread they want to receive messages.
+
 ## 8. Tell the owner what's left
 
 Say so explicitly rather than doing these yourself:
@@ -156,6 +172,6 @@ Say so explicitly rather than doing these yourself:
 - Installing the authorized_keys line on the peer (and the reverse
   direction, if both of you will send).
 - Anything on the peer machine: its install, its `init`, its key.
-- The installed skill tells the agent to keep `telex wait --json` running as a
+- The Claude Code skill tells the agent to keep `telex wait --json` running as a
   background task so that an arriving message wakes it. That starts per
   session; mention it, and don't start a polling `/loop` unprompted.
